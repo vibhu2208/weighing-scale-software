@@ -69,7 +69,12 @@ function isWaiting(row) {
   return Boolean(row.release_at) && new Date(row.release_at).getTime() > Date.now();
 }
 
+function isOnHold(row) {
+  return Boolean(row.hold_for_push);
+}
+
 function syncState(row) {
+  if (isOnHold(row)) return { key: 'hold', tone: 'neutral', label: 'On hold' };
   if (isWaiting(row)) return { key: 'waiting', tone: 'info', label: 'Waiting' };
   if (row.synced_to_local) return { key: 'synced', tone: 'success', label: 'Synced' };
   return { key: 'pending', tone: 'warning', label: 'Pending' };
@@ -119,6 +124,8 @@ export default function BulkPhotoUpload() {
   const [photoMapping, setPhotoMapping] = useState(loadPhotoMapping);
   const [configOpen, setConfigOpen] = useState(false);
   const [draftMapping, setDraftMapping] = useState(loadPhotoMapping);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [pushBusy, setPushBusy] = useState(false);
   const zipAbortRef = useRef(null);
   const zipTimerRef = useRef(null);
 
@@ -222,7 +229,30 @@ export default function BulkPhotoUpload() {
       }),
     [createAllTrips],
   );
-  const imagesLocked = Boolean(createAllStatus) || Boolean(imageBusyId);
+  const holdTrips = useMemo(
+    () => filteredRows.filter((row) => row?.id && isOnHold(row)),
+    [filteredRows],
+  );
+  const selectedHoldIds = useMemo(
+    () => holdTrips.filter((row) => selectedIds.has(row.id)).map((row) => row.id),
+    [holdTrips, selectedIds],
+  );
+  const allHoldSelected =
+    holdTrips.length > 0 && holdTrips.every((row) => selectedIds.has(row.id));
+  const imagesLocked = Boolean(createAllStatus) || Boolean(imageBusyId) || pushBusy;
+
+  useEffect(() => {
+    const valid = new Set(holdTrips.map((row) => row.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed || next.size !== prev.size ? next : prev;
+    });
+  }, [holdTrips]);
 
   const assignments = useMemo(
     () => buildPhotoAssignments(files, rows, overrides),
@@ -705,6 +735,58 @@ export default function BulkPhotoUpload() {
     setZipOpen(false);
   }
 
+  function toggleSelect(id) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectAllHold() {
+    setSelectedIds(() => {
+      if (allHoldSelected) return new Set();
+      return new Set(holdTrips.map((row) => row.id));
+    });
+  }
+
+  async function pushVehicles(ids, { all = false } = {}) {
+    const list = [...new Set((ids || []).filter(Boolean))];
+    if (!list.length || pushBusy) return;
+    setPushBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await api.pushRemoteTrips(list);
+      const queued = result.queued || 0;
+      const waiting = result.waiting || 0;
+      const skipped =
+        (result.skipped || 0) +
+        (result.already_synced || 0) +
+        (result.already_pending || 0);
+      const failed = result.failed || 0;
+      const parts = [];
+      if (queued) parts.push(`${queued} queued for PC`);
+      if (waiting) parts.push(`${waiting} released hold (waiting until close time)`);
+      if (skipped) parts.push(`${skipped} skipped`);
+      if (failed) parts.push(`${failed} failed`);
+      setMessage(
+        `${all ? 'Sync all' : 'Push / Sync vehicles'}: ${parts.join(' · ') || 'done'}.`,
+      );
+      if (failed) {
+        const firstFail = (result.results || []).find((r) => r.status === 'failed');
+        if (firstFail?.error) setError(firstFail.error);
+      }
+      setSelectedIds(new Set());
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
   async function downloadReportsZip() {
     if (!zipTrips.length || zipBusy) return;
     setZipBusy(true);
@@ -754,7 +836,9 @@ export default function BulkPhotoUpload() {
           Drop all vehicle images in one go. Files are matched by filename: last 4 digits of the
           vehicle, a hyphen, then <span className="font-mono text-slate-300">ac1–ac3</span> (arrival)
           or <span className="font-mono text-slate-300">dc1–dc3</span> (departure). Example:{' '}
-          <span className="font-mono text-slate-300">8715-ac1.jpg</span>.{' '}
+          <span className="font-mono text-slate-300">8715-ac1.jpg</span>. New trips stay{' '}
+          <span className="text-slate-300">On hold</span> until you{' '}
+          <span className="text-slate-300">Push / Sync vehicles</span> to the on-prem PC.{' '}
           <Link to="/plan-gaps/fill" className="text-brand-300 hover:underline">
             Fill blocked slips
           </Link>
@@ -821,9 +905,37 @@ export default function BulkPhotoUpload() {
         >
           Create remaining ({remainingTripsWithoutImages.length})
         </button>
+        <button
+          type="button"
+          className="btn-primary text-xs"
+          disabled={!selectedHoldIds.length || busy || zipBusy || imagesLocked}
+          onClick={() => pushVehicles(selectedHoldIds)}
+          title="Sync selected on-hold slips to the on-prem PC"
+        >
+          {pushBusy
+            ? 'Pushing…'
+            : `Push / Sync vehicles (${selectedHoldIds.length})`}
+        </button>
+        <button
+          type="button"
+          className="btn-ghost text-xs"
+          disabled={!holdTrips.length || busy || zipBusy || imagesLocked}
+          onClick={() => {
+            const ids = holdTrips.map((row) => row.id);
+            const ok = window.confirm(
+              `Sync all ${ids.length} on-hold slip(s) in this list to the on-prem PC?`,
+            );
+            if (!ok) return;
+            pushVehicles(ids, { all: true });
+          }}
+          title="Sync every on-hold slip in the current list"
+        >
+          Sync all ({holdTrips.length})
+        </button>
         <span className="text-xs text-slate-500">
           {filteredRows.length} of {rows.length} trip{rows.length === 1 ? '' : 's'} ·{' '}
-          {remainingTripsWithoutImages.length} missing photos · {dayLabel(day, customDate)}
+          {holdTrips.length} on hold · {remainingTripsWithoutImages.length} missing photos ·{' '}
+          {dayLabel(day, customDate)}
         </span>
       </div>
 
@@ -871,6 +983,7 @@ export default function BulkPhotoUpload() {
           onChange={(e) => setSyncFilter(e.target.value)}
         >
           <option value="all">All sync</option>
+          <option value="hold">On hold</option>
           <option value="synced">Synced</option>
           <option value="pending">Pending</option>
           <option value="waiting">Waiting</option>
@@ -898,6 +1011,16 @@ export default function BulkPhotoUpload() {
         <table className="w-full text-sm">
           <thead>
             <tr className="text-left text-slate-400 border-b border-slate-800">
+              <th className="p-3 w-10">
+                <input
+                  type="checkbox"
+                  checked={allHoldSelected}
+                  disabled={!holdTrips.length || imagesLocked}
+                  onChange={toggleSelectAllHold}
+                  title="Select all on-hold slips"
+                  aria-label="Select all on-hold slips"
+                />
+              </th>
               <th className="p-3">Slip</th>
               <th className="p-3">Vehicle</th>
               <th className="p-3">Operator</th>
@@ -914,8 +1037,22 @@ export default function BulkPhotoUpload() {
               const filled = filledPhotoCount(row);
               const sync = syncState(row);
               const slip = String(row.slip_number || '').trim();
+              const onHold = isOnHold(row);
               return (
                 <tr key={row.id} className="border-b border-slate-800/60 align-top">
+                  <td className="p-3">
+                    {onHold ? (
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(row.id)}
+                        disabled={imagesLocked}
+                        onChange={() => toggleSelect(row.id)}
+                        aria-label={`Select ${row.slip_number || row.id} for push`}
+                      />
+                    ) : (
+                      <span className="text-slate-700">—</span>
+                    )}
+                  </td>
                   <td className="p-3 font-mono text-xs whitespace-nowrap">
                     {row.slip_number}
                     <div className="text-slate-500 mt-1">
@@ -938,12 +1075,17 @@ export default function BulkPhotoUpload() {
                   </td>
                   <td className="p-3">
                     <Badge tone={sync.tone}>{sync.label}</Badge>
-                    {isWaiting(row) && (
+                    {onHold && (
+                      <div className="text-[11px] text-slate-500 mt-1 whitespace-nowrap">
+                        admin only · push to sync
+                      </div>
+                    )}
+                    {!onHold && isWaiting(row) && (
                       <div className="text-[11px] text-slate-500 mt-1 whitespace-nowrap">
                         until {fmtDate(row.release_at)}
                       </div>
                     )}
-                    {row.synced_at && !isWaiting(row) && (
+                    {row.synced_at && !onHold && !isWaiting(row) && (
                       <div className="text-[11px] text-slate-500 mt-1 whitespace-nowrap">
                         {fmtDate(row.synced_at)}
                       </div>
@@ -1048,7 +1190,7 @@ export default function BulkPhotoUpload() {
             })}
             {!loading && filteredRows.length === 0 && (
               <tr>
-                <td colSpan={8} className="p-6 text-center text-slate-500">
+                <td colSpan={9} className="p-6 text-center text-slate-500">
                   No remote trips for {dayLabel(day, customDate)}
                   {rows.length ? ' with these filters' : ''}.{' '}
                   <Link to="/plan-gaps/fill" className="text-brand-300 hover:underline">

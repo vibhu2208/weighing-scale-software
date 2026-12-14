@@ -16,6 +16,10 @@ function isWaiting(row) {
   return Boolean(row.release_at) && new Date(row.release_at).getTime() > Date.now();
 }
 
+function isOnHold(row) {
+  return Boolean(row.hold_for_push);
+}
+
 /** When the PC could first import the trip: creation, or the close time for trips held until then. */
 function readyAt(row) {
   const created = new Date(row.created_at).getTime();
@@ -34,6 +38,7 @@ function fmtDelay(ms) {
 }
 
 function syncState(row) {
+  if (isOnHold(row)) return { tone: 'neutral', label: 'On hold' };
   if (isWaiting(row)) return { tone: 'info', label: 'Waiting' };
   if (row.synced_to_local) return { tone: 'success', label: 'Synced' };
   return { tone: 'warning', label: 'Pending' };
@@ -94,8 +99,9 @@ export default function CreatedTripsSync({
         <div>
           <h3 className="text-sm font-medium text-slate-200">Created trips and PC sync</h3>
           <p className="text-xs text-slate-500 mt-0.5">
-            Latest remote trips and when the weighbridge PC imported each one. Trips with a future
-            close time show Waiting until then. Auto-refreshes every 30s
+            Latest remote trips and when the weighbridge PC imported each one. New trips stay On
+            hold until Push / Sync from Bulk Photos; future close times show Waiting until then.
+            Auto-refreshes every 30s
             {updatedAt ? ` · updated ${updatedAt.toLocaleTimeString('en-IN')}` : ''}.
           </p>
         </div>
@@ -168,7 +174,12 @@ export default function CreatedTripsSync({
                   </td>
                   <td className="p-3">
                     <Badge tone={state.tone}>{state.label}</Badge>
-                    {isWaiting(row) && (
+                    {isOnHold(row) && (
+                      <div className="text-xs text-slate-500 mt-1 whitespace-nowrap">
+                        push from Bulk Photos
+                      </div>
+                    )}
+                    {!isOnHold(row) && isWaiting(row) && (
                       <div className="text-xs text-slate-500 mt-1 whitespace-nowrap">
                         until {fmtDate(row.release_at)}
                       </div>

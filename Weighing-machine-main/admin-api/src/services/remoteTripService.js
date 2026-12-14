@@ -340,11 +340,18 @@ function buildCreatePayload(body = {}, lists = {}) {
 
   if (values.slip_number) payload.slip_number = values.slip_number;
 
-  // Future close times stay hidden from the weighbridge until that moment.
-  if (!open && new Date(values.timestamp_out).getTime() > Date.now()) {
-    payload.synced_to_local = true;
-    payload.release_at = values.timestamp_out;
-    payload.mcg_status = 'waiting';
+  // Stay hidden from the weighbridge until Bulk Photos "Push / Sync vehicles".
+  // Photos and edits stay admin-only while hold_for_push is true.
+  payload.synced_to_local = true;
+  payload.hold_for_push = true;
+
+  // After push, future close times stay parked until that moment.
+  if (!open && !cancelled && values.timestamp_out) {
+    const outMs = new Date(values.timestamp_out).getTime();
+    if (Number.isFinite(outMs) && outMs > Date.now()) {
+      payload.release_at = values.timestamp_out;
+      payload.mcg_status = 'waiting';
+    }
   }
 
   const photoCols = [
@@ -563,6 +570,19 @@ async function ensureReleaseColumn(queryFn) {
   releaseColumnReady = true;
 }
 
+let holdForPushColumnReady = false;
+/** Manual gate: trip stays off the weighbridge until Bulk Photos push. */
+async function ensureHoldForPushColumn(queryFn) {
+  if (holdForPushColumnReady) return;
+  const cols = await loadRemoteTripColumns(queryFn);
+  if (!cols.has('hold_for_push')) {
+    await runRemoteTripDdl([
+      `ALTER TABLE remote_trips ADD COLUMN IF NOT EXISTS hold_for_push BOOLEAN NOT NULL DEFAULT false`,
+    ]);
+  }
+  holdForPushColumnReady = true;
+}
+
 let updatedAtColumnReady = false;
 /** attachPhotos / photo recovery bump this; older RDS dumps may lack the column. */
 async function ensureUpdatedAtColumn(queryFn) {
@@ -602,12 +622,23 @@ function isHeldUntilOutTime(row) {
   return Number.isFinite(at) && at > Date.now();
 }
 
+function isHeldForPush(row) {
+  return Boolean(row?.hold_for_push);
+}
+
+/** True while the trip must stay off the weighbridge PC. */
+function isParkedFromPc(row) {
+  return isHeldForPush(row) || isHeldUntilOutTime(row);
+}
+
 /**
  * Park unsynced trips whose close time is still in the future, then release
  * any that have reached timestamp_out so the weighbridge PC imports them.
+ * Trips with hold_for_push stay parked until Bulk Photos push clears the hold.
  */
 async function runOutTimeRelease(queryFn) {
   await ensureReleaseColumn(queryFn);
+  await ensureHoldForPushColumn(queryFn);
 
   await queryFn(
     `UPDATE remote_trips
@@ -619,6 +650,7 @@ async function runOutTimeRelease(queryFn) {
          END
      WHERE synced_to_local = false
        AND local_id IS NULL
+       AND hold_for_push = false
        AND timestamp_out > now()`,
   );
 
@@ -630,6 +662,7 @@ async function runOutTimeRelease(queryFn) {
      WHERE release_at IS NOT NULL
        AND release_at <= now()
        AND local_id IS NULL
+       AND hold_for_push = false
      RETURNING id, slip_number`,
   );
 
@@ -665,6 +698,7 @@ function startOutTimeReleaseWorker(queryFn, intervalMs = 15000) {
 
 async function createRemoteTrip(queryFn, body = {}, options = {}) {
   await ensureReleaseColumn(queryFn);
+  await ensureHoldForPushColumn(queryFn);
   await ensureOpenTicketColumns(queryFn);
   const lists = options.lists || (await loadMasterLists());
   const data = buildCreatePayload(body, lists);
@@ -796,6 +830,7 @@ async function importRemoteTrips(queryFn, trips, { dryRun = false } = {}) {
   }
 
   await ensureReleaseColumn(queryFn);
+  await ensureHoldForPushColumn(queryFn);
   await ensureOpenTicketColumns(queryFn);
   const lists = await loadMasterLists();
 
@@ -1500,14 +1535,20 @@ function readIsoBound(value) {
 }
 
 async function listRemoteTrips(queryFn, filters = {}) {
+  await ensureHoldForPushColumn(queryFn);
+  await ensureReleaseColumn(queryFn);
+
   const clauses = [];
   const params = [];
   let idx = 1;
 
   if (filters.pending === 'true' || filters.pending === true) {
     clauses.push(
-      `(synced_to_local = false OR (release_at IS NOT NULL AND release_at > now()))`,
+      `(synced_to_local = false OR hold_for_push = true OR (release_at IS NOT NULL AND release_at > now()))`,
     );
+  }
+  if (filters.hold_for_push === 'true' || filters.hold_for_push === true) {
+    clauses.push(`hold_for_push = true`);
   }
   if (filters.search && String(filters.search).trim()) {
     const term = `%${String(filters.search).trim()}%`;
@@ -1538,7 +1579,8 @@ async function listRemoteTrips(queryFn, filters = {}) {
   const res = await queryFn(
     `SELECT id, slip_number, truck_number, customer_name, destination, material,
             operator_name, tare_weight, gross_weight, net_weight, vehicle_type,
-            timestamp_in, timestamp_out, ticket_status, synced_to_local, synced_at, local_id, release_at,
+            timestamp_in, timestamp_out, ticket_status, synced_to_local, synced_at, local_id,
+            release_at, hold_for_push,
             mcg_status, created_at, report_s3_key,
             arrival_photo_1, arrival_photo_2, arrival_photo_3,
             departure_photo_1, departure_photo_2, departure_photo_3
@@ -1564,6 +1606,7 @@ async function getRemoteTripsByIds(queryFn, ids = []) {
 }
 
 async function attachPhotos(queryFn, id, photoS3Keys = []) {
+  await ensureHoldForPushColumn(queryFn);
   const row = await getRemoteTrip(queryFn, id);
   if (!row) throw new Error('Remote trip not found');
   await ensureUpdatedAtColumn(queryFn);
@@ -1601,9 +1644,9 @@ async function attachPhotos(queryFn, id, photoS3Keys = []) {
 
   // If PC already imported the trip before photos were attached, re-queue so
   // RemoteTripSync can download the new S3 keys onto the local ticket.
-  // Held future tickets stay hidden until close time.
-  const heldUntilOutTime = isHeldUntilOutTime(row);
-  if (row.synced_to_local && !heldUntilOutTime) {
+  // Hold-for-push and future close times stay hidden until released.
+  const parked = isParkedFromPc(row);
+  if (row.synced_to_local && !parked) {
     updates.synced_at = null;
   }
 
@@ -1613,7 +1656,7 @@ async function attachPhotos(queryFn, id, photoS3Keys = []) {
   const sets = [
     ...cols.map((c, i) => `${c} = $${i + 2}`),
     'updated_at = now()',
-    ...(!heldUntilOutTime ? ['synced_to_local = false'] : []),
+    ...(!parked ? ['synced_to_local = false'] : []),
   ];
   const values = cols.map((c) => updates[c]);
 
@@ -1635,7 +1678,7 @@ async function attachPhotos(queryFn, id, photoS3Keys = []) {
     } catch (err) {
       console.warn('[remoteTrip] mirror upsert on photos failed', err.message);
     }
-    if (!isHeldUntilOutTime(trip)) {
+    if (!isParkedFromPc(trip)) {
       // Re-notify weighbridge (INSERT trigger already fired; photos often arrive after).
       try {
         await queryFn(`SELECT pg_notify('new_remote_trip', $1)`, [String(trip.id)]);
@@ -1647,6 +1690,131 @@ async function attachPhotos(queryFn, id, photoS3Keys = []) {
   return trip;
 }
 
+const PUSH_MAX_TRIPS = 200;
+
+/**
+ * Clear hold_for_push so selected trips can reach the weighbridge PC.
+ * If close time is still in the future, keep them parked until release_at.
+ */
+async function pushRemoteTrips(queryFn, ids = []) {
+  await ensureHoldForPushColumn(queryFn);
+  await ensureReleaseColumn(queryFn);
+  await ensureUpdatedAtColumn(queryFn);
+
+  const list = [
+    ...new Set((ids || []).map((id) => String(id || '').trim()).filter((id) => id && id.length <= 80)),
+  ];
+  if (!list.length) {
+    const err = new Error('ids required');
+    err.status = 400;
+    throw err;
+  }
+  if (list.length > PUSH_MAX_TRIPS) {
+    const err = new Error(`At most ${PUSH_MAX_TRIPS} trips per push (got ${list.length})`);
+    err.status = 400;
+    throw err;
+  }
+
+  const loaded = await getRemoteTripsByIds(queryFn, list);
+  const results = [];
+
+  for (let i = 0; i < list.length; i += 1) {
+    const id = list[i];
+    const row = loaded[i];
+    if (!row) {
+      results.push({ id, status: 'failed', error: 'not found' });
+      continue;
+    }
+
+    const slip = String(row.slip_number || '').trim();
+    const ticketStatus = String(row.ticket_status || '').toUpperCase();
+    if (ticketStatus === 'CANCELLED') {
+      results.push({ id, slip_number: slip, status: 'skipped', error: 'cancelled' });
+      continue;
+    }
+    if (row.local_id && row.synced_to_local && !isHeldForPush(row)) {
+      results.push({ id, slip_number: slip, status: 'already_synced' });
+      continue;
+    }
+    if (!isHeldForPush(row) && !row.synced_to_local) {
+      results.push({ id, slip_number: slip, status: 'already_pending' });
+      continue;
+    }
+    if (!isHeldForPush(row) && isHeldUntilOutTime(row)) {
+      results.push({
+        id,
+        slip_number: slip,
+        status: 'waiting',
+        release_at: row.release_at,
+      });
+      continue;
+    }
+    if (!isHeldForPush(row)) {
+      results.push({ id, slip_number: slip, status: 'skipped', error: 'not on hold' });
+      continue;
+    }
+
+    const stillWaiting = isHeldUntilOutTime(row);
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await queryFn(
+        stillWaiting
+          ? `UPDATE remote_trips
+             SET hold_for_push = false,
+                 synced_to_local = true,
+                 updated_at = now()
+             WHERE id = $1 AND hold_for_push = true
+             RETURNING *`
+          : `UPDATE remote_trips
+             SET hold_for_push = false,
+                 synced_to_local = false,
+                 release_at = NULL,
+                 synced_at = NULL,
+                 mcg_status = CASE WHEN mcg_status = 'waiting' THEN 'pending' ELSE mcg_status END,
+                 updated_at = now()
+             WHERE id = $1 AND hold_for_push = true
+             RETURNING *`,
+        [id],
+      );
+      const trip = res.rows[0];
+      if (!trip) {
+        results.push({ id, slip_number: slip, status: 'skipped', error: 'already released' });
+        continue;
+      }
+
+      if (!stillWaiting) {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await queryFn(`SELECT pg_notify('new_remote_trip', $1)`, [String(trip.id)]);
+        } catch (err) {
+          console.warn('[remoteTrip] push notify failed', trip.slip_number, err.message);
+        }
+      }
+
+      results.push({
+        id: trip.id,
+        slip_number: trip.slip_number,
+        status: stillWaiting ? 'waiting' : 'queued',
+        release_at: trip.release_at || null,
+        trip,
+      });
+    } catch (err) {
+      results.push({ id, slip_number: slip, status: 'failed', error: err.message });
+    }
+  }
+
+  const count = (status) => results.filter((r) => r.status === status).length;
+  return {
+    results,
+    queued: count('queued'),
+    waiting: count('waiting'),
+    already_synced: count('already_synced'),
+    already_pending: count('already_pending'),
+    skipped: count('skipped'),
+    failed: count('failed'),
+  };
+}
+
 /**
  * Clear PC sync flags so the weighbridge re-imports this remote trip.
  */
@@ -1655,6 +1823,11 @@ async function resyncRemoteTrip(queryFn, id) {
   if (!row) {
     const err = new Error('Remote trip not found');
     err.status = 404;
+    throw err;
+  }
+  if (isHeldForPush(row)) {
+    const err = new Error('Trip is on hold — use Push / Sync vehicles first');
+    err.status = 400;
     throw err;
   }
   if (!row.synced_to_local) {
@@ -1855,15 +2028,21 @@ module.exports = {
   createRemoteTrip,
   importRemoteTrips,
   BULK_MAX_TRIPS,
+  PUSH_MAX_TRIPS,
   listRemoteTrips,
   getRemoteTrip,
   getRemoteTripsByIds,
   attachPhotos,
+  pushRemoteTrips,
   resyncRemoteTrip,
   cancelRemoteTrip,
   deleteRemoteTrip,
   ensureProtectCreateImagePhotos,
   ensureUpdatedAtColumn,
+  ensureHoldForPushColumn,
+  isHeldForPush,
+  isHeldUntilOutTime,
+  isParkedFromPc,
   upsertMirrorFromRemoteTrip,
   reconcileRemoteTripsToMirror,
   reconcileRemoteTripsFromMirror,

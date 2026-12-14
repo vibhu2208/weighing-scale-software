@@ -947,8 +947,7 @@ async function processRemoteRow(row, attempt = 0) {
 }
 
 async function loadPendingRows() {
-  const res = await pg.query(
-    `SELECT * FROM remote_trips
+  const baseWhere = `
      WHERE (
         synced_to_local = false
         OR (
@@ -960,11 +959,29 @@ async function loadPendingRows() {
         )
       )
       AND (timestamp_out IS NULL OR timestamp_out <= now())
-      AND (release_at IS NULL OR release_at <= now())
+      AND (release_at IS NULL OR release_at <= now())`;
+  const orderLimit = `
      ORDER BY timestamp_out ASC NULLS LAST, created_at ASC
-     LIMIT 50`,
-  );
-  return res.rows || [];
+     LIMIT 50`;
+
+  try {
+    const res = await pg.query(
+      `SELECT * FROM remote_trips
+       ${baseWhere}
+       AND COALESCE(hold_for_push, false) = false
+       ${orderLimit}`,
+    );
+    return res.rows || [];
+  } catch (err) {
+    // Older RDS before admin-api added hold_for_push — fall back without the gate.
+    if (!/hold_for_push/i.test(String(err.message || ''))) throw err;
+    const res = await pg.query(
+      `SELECT * FROM remote_trips
+       ${baseWhere}
+       ${orderLimit}`,
+    );
+    return res.rows || [];
+  }
 }
 
 function isBusy() {

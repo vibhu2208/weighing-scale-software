@@ -355,6 +355,14 @@ export const api = {
     });
   },
 
+  /** Release hold_for_push so selected trips can sync to the on-prem PC. */
+  pushRemoteTrips(ids) {
+    return request('/remote-trips/push', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
+  },
+
   deleteRemoteTrip(id) {
     return request(`/remote-trips/${encodeURIComponent(id)}`, {
       method: 'DELETE',

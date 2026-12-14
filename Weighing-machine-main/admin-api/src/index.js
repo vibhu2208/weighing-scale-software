@@ -99,9 +99,12 @@ async function bootstrap() {
     const {
       ensureProtectCreateImagePhotos,
       ensureUpdatedAtColumn,
+      ensureHoldForPushColumn,
     } = require('./services/remoteTripService');
     await ensureUpdatedAtColumn(query);
     console.log('[api] remote_trips.updated_at ready');
+    await ensureHoldForPushColumn(query);
+    console.log('[api] remote_trips.hold_for_push ready');
     await ensureProtectCreateImagePhotos(query);
     console.log('[api] create-image photo protection trigger ready');
   } catch (err) {

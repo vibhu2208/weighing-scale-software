@@ -1,6 +1,7 @@
 export default function Badge({ children, tone = 'default' }) {
   const tones = {
     default: 'bg-slate-800 text-slate-200',
+    neutral: 'bg-slate-700/80 text-slate-300',
     success: 'bg-emerald-900/60 text-emerald-300',
     warning: 'bg-amber-900/60 text-amber-300',
     danger: 'bg-red-900/60 text-red-300',

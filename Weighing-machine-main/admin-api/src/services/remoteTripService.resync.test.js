@@ -34,6 +34,7 @@ test('resync clears sync flags and notifies', async () => {
     id: 'rt-1',
     slip_number: 'WB8105',
     synced_to_local: true,
+    hold_for_push: false,
     synced_at: '2026-11-07T10:00:00.000Z',
     local_id: 42,
     release_at: null,
@@ -64,7 +65,18 @@ test('resync rejects waiting trip', async () => {
   const { queryFn } = mockQuery({
     id: 'rt-3',
     synced_to_local: true,
+    hold_for_push: false,
     release_at: new Date(Date.now() + 60_000).toISOString(),
   });
   await assert.rejects(() => resyncRemoteTrip(queryFn, 'rt-3'), /waiting/i);
+});
+
+test('resync rejects hold-for-push trip', async () => {
+  const { queryFn } = mockQuery({
+    id: 'rt-4',
+    synced_to_local: true,
+    hold_for_push: true,
+    release_at: null,
+  });
+  await assert.rejects(() => resyncRemoteTrip(queryFn, 'rt-4'), /on hold/i);
 });

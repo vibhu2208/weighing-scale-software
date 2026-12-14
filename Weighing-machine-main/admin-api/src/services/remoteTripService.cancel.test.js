@@ -73,5 +73,7 @@ assert.strictEqual(payload.mcg_status, 'skipped');
 assert.strictEqual(payload.gross_weight, 0);
 assert.strictEqual(payload.material, 'CANCEL');
 assert.strictEqual(payload.timestamp_out, payload.timestamp_in);
+assert.strictEqual(payload.hold_for_push, true);
+assert.strictEqual(payload.synced_to_local, true);
 
 console.log('remoteTripService cancelled ticket tests passed');

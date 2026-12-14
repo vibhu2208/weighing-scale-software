@@ -1223,18 +1223,22 @@ export default function RemoteTrips() {
                   <td className="p-3">
                     <Badge
                       tone={
-                        row.release_at && new Date(row.release_at).getTime() > Date.now()
-                          ? 'info'
-                          : row.synced_to_local
-                            ? 'success'
-                            : 'warning'
+                        row.hold_for_push
+                          ? 'neutral'
+                          : row.release_at && new Date(row.release_at).getTime() > Date.now()
+                            ? 'info'
+                            : row.synced_to_local
+                              ? 'success'
+                              : 'warning'
                       }
                     >
-                      {row.release_at && new Date(row.release_at).getTime() > Date.now()
-                        ? 'Waiting'
-                        : row.synced_to_local
-                          ? 'Synced'
-                          : 'Pending'}
+                      {row.hold_for_push
+                        ? 'On hold'
+                        : row.release_at && new Date(row.release_at).getTime() > Date.now()
+                          ? 'Waiting'
+                          : row.synced_to_local
+                            ? 'Synced'
+                            : 'Pending'}
                     </Badge>
                     <RemoveRemoteTripButton
                       tripId={row.id}

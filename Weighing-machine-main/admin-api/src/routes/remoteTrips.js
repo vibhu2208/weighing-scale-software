@@ -11,6 +11,7 @@ const {
   getRemoteTrip,
   getRemoteTripsByIds,
   attachPhotos,
+  pushRemoteTrips,
   resyncRemoteTrip,
   cancelRemoteTrip,
   deleteRemoteTrip,
@@ -391,6 +392,33 @@ router.post('/bulk', async (req, res) => {
     return res.json({ ok: true, ...result });
   } catch (err) {
     return res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+/**
+ * Release hold_for_push so selected remote trips can sync to the on-prem PC.
+ * Body: { ids: string[] }
+ */
+router.post('/push', async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const result = await pushRemoteTrips(query, ids);
+    const trips = (result.results || [])
+      .map((r) => r.trip)
+      .filter(Boolean);
+    const withMedia = await Promise.all(trips.map(attachTripMedia));
+    const byId = new Map(withMedia.map((t) => [String(t.id), t]));
+    return res.json({
+      ok: true,
+      ...result,
+      results: (result.results || []).map((r) => ({
+        ...r,
+        trip: r.trip ? byId.get(String(r.trip.id)) || r.trip : undefined,
+      })),
+    });
+  } catch (err) {
+    const status = err.status || 400;
+    return res.status(status).json({ ok: false, error: err.message });
   }
 });
 

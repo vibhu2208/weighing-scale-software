@@ -1341,7 +1341,8 @@ export default function FillBlockedSlips() {
         setRefreshKey((k) => k + 1);
         setMessage(
           `Created ${data.summary.created} trip(s). The weighbridge PC picks them up on its next pull` +
-            ' (out times in the future wait until that time). Attach vehicle photos from Bulk Photos.',
+            '. Trips stay on hold until Push / Sync vehicles in Bulk Photos' +
+            ' (future out times still wait until that time after push).',
         );
         await load();
       }
