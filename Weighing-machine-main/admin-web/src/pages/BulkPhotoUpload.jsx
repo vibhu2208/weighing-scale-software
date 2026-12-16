@@ -362,6 +362,15 @@ export default function BulkPhotoUpload() {
     setResults(null);
   }
 
+  function mediaClearPatch(pass, slot) {
+    const col = `${pass}_photo_${slot}`;
+    return {
+      [col]: null,
+      [`${col}_url`]: null,
+      [`${col}_thumb_url`]: null,
+    };
+  }
+
   async function removeTripPhoto(row, slot, incoming) {
     setError('');
     setMessage('');
@@ -379,23 +388,25 @@ export default function BulkPhotoUpload() {
       return;
     }
 
+    const snapshot = { ...row };
+    // Optimistic: drop key + stale presigned URLs immediately.
+    applyTripUpdate({ id: row.id, ...mediaClearPatch(slot.pass, slot.slot) });
     try {
       const res = await api.clearRemoteTripPhotos(row.id, [
         { pass: slot.pass, slot: slot.slot },
       ]);
-      if (res?.trip) applyTripUpdate(res.trip);
-      else {
-        applyTripUpdate({
-          ...row,
-          [col]: null,
-          [`${col}_url`]: null,
-          [`${col}_thumb_url`]: null,
-        });
+      const patch = mediaClearPatch(slot.pass, slot.slot);
+      for (const clearedCol of res?.columns || []) {
+        patch[clearedCol] = null;
+        patch[`${clearedCol}_url`] = null;
+        patch[`${clearedCol}_thumb_url`] = null;
       }
+      applyTripUpdate({ ...(res?.trip || {}), id: row.id, ...patch });
       setMessage(
         `Removed ${String(slot.code || '').toUpperCase()} on ${row.slip_number}. Weighbridge PC clears it on the next sync.`,
       );
     } catch (err) {
+      applyTripUpdate(snapshot);
       setError(err.message);
     }
   }
@@ -445,7 +456,28 @@ export default function BulkPhotoUpload() {
   }
 
   function applyTripUpdate(next) {
-    setRows((prev) => prev.map((r) => (r.id === next.id ? { ...r, ...next } : r)));
+    if (!next?.id) return;
+    setRows((prev) =>
+      prev.map((r) => {
+        if (r.id !== next.id) return r;
+        const merged = { ...r, ...next };
+        for (const pass of ['arrival', 'departure']) {
+          for (const n of [1, 2, 3]) {
+            const col = `${pass}_photo_${n}`;
+            if (!(col in next) && !(`${col}_url` in next) && !(`${col}_thumb_url` in next)) {
+              continue;
+            }
+            const key = String(merged[col] || '').trim();
+            if (!key || key.toLowerCase() === 'cleared') {
+              merged[col] = null;
+              merged[`${col}_url`] = null;
+              merged[`${col}_thumb_url`] = null;
+            }
+          }
+        }
+        return merged;
+      }),
+    );
   }
 
   async function createImagesForTrips(trips, confirmMessage) {

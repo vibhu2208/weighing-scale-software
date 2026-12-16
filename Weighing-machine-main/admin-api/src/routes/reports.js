@@ -412,10 +412,17 @@ router.post('/:slip/clear-photos', async (req, res) => {
         createdBy: req.user?.email,
       });
     }
+    const mediaPatch = {};
+    for (const col of result.columns || []) {
+      mediaPatch[col] = null;
+      mediaPatch[`${col}_url`] = null;
+      mediaPatch[`${col}_thumb_url`] = null;
+    }
     return res.json({
       ok: true,
       slip_number: result.slip_number,
       columns: result.columns,
+      reportPatch: mediaPatch,
       command,
       localEditQueued: Boolean(command),
     });

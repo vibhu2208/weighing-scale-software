@@ -236,6 +236,17 @@ export default function ReportEdit() {
     }
   }
 
+  function clearReportSlotLocal(prev, pass, slot) {
+    if (!prev) return prev;
+    const column = `${pass}_photo_${slot}`;
+    return {
+      ...prev,
+      [column]: null,
+      [`${column}_url`]: null,
+      [`${column}_thumb_url`]: null,
+    };
+  }
+
   async function onRemoveImage(pass, slot) {
     const key = photoKey(pass, slot);
     const hadPending = Boolean(photos[key] || previews[key]);
@@ -255,21 +266,37 @@ export default function ReportEdit() {
       return;
     }
 
+    const snapshot = report;
+    // Optimistic clear so the thumb disappears without a page refresh.
+    setReport((prev) => clearReportSlotLocal(prev, pass, slot));
+    setLightbox((current) => {
+      if (!current) return current;
+      const label = String(current.label || '');
+      if (label.includes(`Camera ${slot}`) && label.toLowerCase().includes(pass)) return null;
+      return current;
+    });
     setSaving(true);
     try {
-      await api.clearReportPhotos(slip, [{ pass, slot }]);
+      const res = await api.clearReportPhotos(slip, [{ pass, slot }]);
       setReport((prev) => {
         if (!prev) return prev;
-        const next = { ...prev };
-        next[column] = null;
-        next[`${column}_url`] = null;
-        next[`${column}_thumb_url`] = null;
+        let next = clearReportSlotLocal(prev, pass, slot);
+        if (res?.reportPatch) next = { ...next, ...res.reportPatch };
+        for (const clearedCol of res?.columns || []) {
+          next = {
+            ...next,
+            [clearedCol]: null,
+            [`${clearedCol}_url`]: null,
+            [`${clearedCol}_thumb_url`]: null,
+          };
+        }
         return next;
       });
       setMessage(
         `Removed ${pass} camera ${slot} image. Weighbridge PC will clear it on the next sync.`,
       );
     } catch (err) {
+      setReport(snapshot);
       setError(err.message);
     } finally {
       setSaving(false);

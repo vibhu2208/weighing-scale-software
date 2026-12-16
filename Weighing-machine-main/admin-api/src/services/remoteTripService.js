@@ -1727,8 +1727,11 @@ function normalizeClearPhotoColumns(clearSlots = []) {
 /**
  * Delete every S3 object for the given photo columns on a slip so hydrate/recover
  * cannot resurrect a cleared camera slot from leftover versioned keys.
+ * @param {string} slipNumber
+ * @param {string[]} columns
+ * @param {{ knownKeys?: string[] }} [options]
  */
-async function deleteS3ObjectsForPhotoColumns(slipNumber, columns = []) {
+async function deleteS3ObjectsForPhotoColumns(slipNumber, columns = [], options = {}) {
   const slip = String(slipNumber || '').trim();
   const cols = [...new Set((columns || []).filter((c) => PHOTO_CLEAR_COLS.has(c)))];
   if (!slip || !cols.length) return { deleted: [] };
@@ -1755,32 +1758,40 @@ async function deleteS3ObjectsForPhotoColumns(slipNumber, columns = []) {
   }
 
   const toDelete = new Set();
-  for (const prefix of prefixes) {
-    // Higher cap so versioned leftovers beyond the first page still get swept.
-    // eslint-disable-next-line no-await-in-loop
-    const keys = await listKeys(prefix, 200);
+  for (const key of options.knownKeys || []) {
+    const k = String(key || '').trim();
+    if (k && !isClearedPhotoMarker(k)) toDelete.add(k);
+  }
+
+  const listed = await Promise.all(prefixes.map((prefix) => listKeys(prefix, 200)));
+  for (const keys of listed) {
     for (const key of keys) {
       const field = inferPhotoFieldFromKey(key);
       if (field && fieldSet.has(field)) toDelete.add(key);
     }
   }
 
-  const deleted = [];
+  const deleteJobs = [];
   for (const key of toDelete) {
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      await deleteObject(key);
-      deleted.push(key);
-      const thumb =
-        remoteTripPhotoThumbKeyFromKey(key) || mirrorAdminPhotoThumbKeyFromKey(key);
-      if (thumb && thumb !== key) {
-        // eslint-disable-next-line no-await-in-loop
-        await deleteObject(thumb);
-      }
-    } catch (err) {
-      console.warn('[remoteTrip] photo S3 delete failed', { key, message: err.message });
+    deleteJobs.push(
+      deleteObject(key)
+        .then(() => key)
+        .catch((err) => {
+          console.warn('[remoteTrip] photo S3 delete failed', { key, message: err.message });
+          return null;
+        }),
+    );
+    const thumb =
+      remoteTripPhotoThumbKeyFromKey(key) || mirrorAdminPhotoThumbKeyFromKey(key);
+    if (thumb && thumb !== key) {
+      deleteJobs.push(
+        deleteObject(thumb)
+          .then(() => thumb)
+          .catch(() => null),
+      );
     }
   }
+  const deleted = (await Promise.all(deleteJobs)).filter(Boolean);
   return { deleted };
 }
 
@@ -1807,23 +1818,7 @@ async function clearPhotos(queryFn, id, clearSlots = [], options = {}) {
   const siteId = options.siteId || getSiteId();
   const slip = String(row.slip_number || '').trim();
 
-  if (slip) {
-    try {
-      await deleteS3ObjectsForPhotoColumns(slip, cols);
-    } catch (err) {
-      console.warn('[remoteTrip] clear photo S3 sweep failed', err.message);
-    }
-  }
-
-  try {
-    const { clearPdfFingerprints } = require('./pdfContentCache');
-    if (slip) await clearPdfFingerprints(queryFn, slip, siteId);
-  } catch (err) {
-    console.warn('[remoteTrip] clear pdf fingerprints failed', err.message);
-  }
-
-  // Tombstone (not NULL) so PC mirror push cannot COALESCE-fill the slot from
-  // local files before edit_report clearPhotoSlots lands.
+  // Tombstone DB first so list/UI reads cannot race ahead of the S3 sweep.
   const sets = [
     ...cols.map((c, i) => `${c} = $${i + 2}`),
     'updated_at = now()',
@@ -1847,6 +1842,24 @@ async function clearPhotos(queryFn, id, clearSlots = [], options = {}) {
       console.warn('[remoteTrip] mirror photo clear failed', err.message);
     }
   }
+
+  // Sweep S3 + PDF fingerprints in parallel after the tombstone is durable.
+  const knownKeys = cols.map((c) => row[c]).filter(Boolean);
+  await Promise.all([
+    slip
+      ? deleteS3ObjectsForPhotoColumns(slip, cols, { knownKeys }).catch((err) => {
+          console.warn('[remoteTrip] clear photo S3 sweep failed', err.message);
+        })
+      : Promise.resolve(),
+    (async () => {
+      try {
+        const { clearPdfFingerprints } = require('./pdfContentCache');
+        if (slip) await clearPdfFingerprints(queryFn, slip, siteId);
+      } catch (err) {
+        console.warn('[remoteTrip] clear pdf fingerprints failed', err.message);
+      }
+    })(),
+  ]);
 
   // API consumers expect empty slots, not the tombstone string.
   if (trip) {
@@ -1885,18 +1898,11 @@ async function clearReportPhotos(queryFn, slipNumber, clearSlots = [], options =
     return { slip_number: slip, trip, remoteTripId: rt.rows[0].id, columns: cols };
   }
 
-  try {
-    await deleteS3ObjectsForPhotoColumns(slip, cols);
-  } catch (err) {
-    console.warn('[remoteTrip] report clear S3 sweep failed', err.message);
-  }
-  try {
-    const { clearPdfFingerprints } = require('./pdfContentCache');
-    await clearPdfFingerprints(queryFn, slip, siteId);
-  } catch (err) {
-    console.warn('[remoteTrip] clear pdf fingerprints failed', err.message);
-  }
-
+  const prior = await queryFn(
+    `SELECT ${cols.join(', ')} FROM transactions_mirror
+     WHERE site_id = $1 AND UPPER(slip_number) = UPPER($2) LIMIT 1`,
+    [siteId, slip],
+  );
   const mirrorSets = cols.map((c, i) => `${c} = $${i + 3}`);
   const mirror = await queryFn(
     `UPDATE transactions_mirror
@@ -1910,6 +1916,21 @@ async function clearReportPhotos(queryFn, slipNumber, clearSlots = [], options =
     err.status = 404;
     throw err;
   }
+
+  const knownKeys = cols.map((c) => prior.rows[0]?.[c]).filter(Boolean);
+  await Promise.all([
+    deleteS3ObjectsForPhotoColumns(slip, cols, { knownKeys }).catch((err) => {
+      console.warn('[remoteTrip] report clear S3 sweep failed', err.message);
+    }),
+    (async () => {
+      try {
+        const { clearPdfFingerprints } = require('./pdfContentCache');
+        await clearPdfFingerprints(queryFn, slip, siteId);
+      } catch (err) {
+        console.warn('[remoteTrip] clear pdf fingerprints failed', err.message);
+      }
+    })(),
+  ]);
   return { slip_number: slip, trip: null, remoteTripId: null, columns: cols };
 }
 

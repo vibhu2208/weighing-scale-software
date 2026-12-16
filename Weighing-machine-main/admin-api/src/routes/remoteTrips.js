@@ -94,7 +94,11 @@ async function attachTripMedia(row) {
   for (const col of PHOTO_COLS) {
     const fullKey = effectivePhotoKey(out[col]);
     if (!fullKey) {
+      // Explicit nulls so client merges ({ ...old, ...next }) drop stale
+      // presigned URLs instead of keeping the previous thumb/full image.
       out[col] = null;
+      out[`${col}_url`] = null;
+      out[`${col}_thumb_url`] = null;
       continue;
     }
     out[col] = fullKey;
@@ -480,6 +484,8 @@ router.patch('/:id/photos', async (req, res) => {
 router.post('/:id/clear-photos', async (req, res) => {
   try {
     const slots = req.body?.slots || req.body?.clearPhotoSlots || [];
+    const { normalizeClearPhotoColumns } = require('../services/remoteTripService');
+    const columns = normalizeClearPhotoColumns(slots);
     const trip = await clearPhotos(query, req.params.id, slots, { siteId: getSiteId() });
     let localEditQueued = false;
     // Held / future-out trips are not on the PC yet — cloud clear is enough.
@@ -499,9 +505,18 @@ router.post('/:id/clear-photos', async (req, res) => {
       });
       localEditQueued = true;
     }
+    // Skip full re-presign of remaining cameras — client already has those URLs.
+    // Only return explicit nulls for cleared slots so merges drop stale thumbs.
+    const patch = { ...trip };
+    for (const col of columns) {
+      patch[col] = null;
+      patch[`${col}_url`] = null;
+      patch[`${col}_thumb_url`] = null;
+    }
     return res.json({
       ok: true,
-      trip: await attachTripMedia(trip),
+      trip: patch,
+      columns,
       localEditQueued,
     });
   } catch (err) {

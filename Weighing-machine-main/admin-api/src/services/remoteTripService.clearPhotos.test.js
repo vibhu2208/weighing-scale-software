@@ -92,6 +92,9 @@ test('clearReportPhotos falls back to mirror-only when no remote trip', async ()
     calls.push({ sql, params });
     if (/information_schema\.columns/i.test(sql)) return schemaCols();
     if (/SELECT id FROM remote_trips/.test(sql)) return { rows: [] };
+    if (/SELECT .+ FROM transactions_mirror/.test(sql)) {
+      return { rows: [{ departure_photo_2: 'sites/WB-03/mirror/WB9102/departure_cam-2.jpg' }] };
+    }
     if (/UPDATE transactions_mirror/.test(sql)) {
       return { rows: [{ slip_number: 'WB9102' }] };
     }
