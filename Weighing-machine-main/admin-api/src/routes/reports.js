@@ -392,6 +392,39 @@ router.post('/:slip/delete', async (req, res) => {
   }
 });
 
+router.post('/:slip/clear-photos', async (req, res) => {
+  try {
+    const slip = String(req.params.slip || '').trim();
+    if (!slip) return res.status(400).json({ ok: false, error: 'Slip is required' });
+    const slots = req.body?.slots || req.body?.clearPhotoSlots || [];
+    const { clearReportPhotos, isParkedFromPc } = require('../services/remoteTripService');
+    const result = await clearReportPhotos(query, slip, slots, { siteId: getSiteId() });
+    let command = null;
+    const parked = result.trip ? isParkedFromPc(result.trip) : false;
+    // Mirror-only PC reports always get a clear command; parked remote trips stay admin-only.
+    if (!parked) {
+      command = await createCommand({
+        type: 'edit_report',
+        payload: {
+          slipNumber: slip,
+          clearPhotoSlots: slots,
+        },
+        createdBy: req.user?.email,
+      });
+    }
+    return res.json({
+      ok: true,
+      slip_number: result.slip_number,
+      columns: result.columns,
+      command,
+      localEditQueued: Boolean(command),
+    });
+  } catch (err) {
+    const status = err.status || (/not found/i.test(err.message) ? 404 : 400);
+    return res.status(status).json({ ok: false, error: err.message });
+  }
+});
+
 router.post('/:slip/cancel', async (req, res) => {
   try {
     const slip = String(req.params.slip || '').trim();

@@ -7,6 +7,7 @@ import CreateTripImagesButton, {
   FATAL_CREATE_RE,
   createTripImages,
 } from '../components/CreateTripImagesButton.jsx';
+import RemovePhotoButton from '../components/RemovePhotoButton.jsx';
 import RemoveRemoteTripButton from '../components/RemoveRemoteTripButton.jsx';
 import {
   fmtDate,
@@ -359,6 +360,44 @@ export default function BulkPhotoUpload() {
       return next;
     });
     setResults(null);
+  }
+
+  async function removeTripPhoto(row, slot, incoming) {
+    setError('');
+    setMessage('');
+    if (incoming?.fileId) {
+      removeFile(incoming.fileId);
+      setMessage(
+        `Cleared selected ${String(slot.code || '').toUpperCase()} image for ${row.slip_number}.`,
+      );
+      return;
+    }
+
+    const col = `${slot.pass}_photo_${slot.slot}`;
+    if (!row?.[col] && !tripPhotoUrl(row, slot.pass, slot.slot)) {
+      setMessage(`No ${String(slot.code || '').toUpperCase()} image to remove.`);
+      return;
+    }
+
+    try {
+      const res = await api.clearRemoteTripPhotos(row.id, [
+        { pass: slot.pass, slot: slot.slot },
+      ]);
+      if (res?.trip) applyTripUpdate(res.trip);
+      else {
+        applyTripUpdate({
+          ...row,
+          [col]: null,
+          [`${col}_url`]: null,
+          [`${col}_thumb_url`]: null,
+        });
+      }
+      setMessage(
+        `Removed ${String(slot.code || '').toUpperCase()} on ${row.slip_number}. Weighbridge PC clears it on the next sync.`,
+      );
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
   function clearFiles() {
@@ -1132,29 +1171,35 @@ export default function BulkPhotoUpload() {
                               ) : null}
                             </div>
                             {url ? (
-                              <button
-                                type="button"
-                                className="block"
-                                onClick={() =>
-                                  setLightbox({
-                                    url: fullUrl,
-                                    label: `${row.slip_number} ${slot.code.toUpperCase()}`,
-                                  })
-                                }
-                              >
-                                <img
-                                  src={url}
-                                  alt=""
-                                  loading="lazy"
-                                  decoding="async"
-                                  className="h-16 w-[4.5rem] rounded object-cover bg-slate-800 border border-slate-700"
-                                  onError={(e) => {
-                                    if (fullUrl && e.currentTarget.src !== fullUrl) {
-                                      e.currentTarget.src = fullUrl;
-                                    }
-                                  }}
+                              <div className="flex flex-col items-start gap-0.5">
+                                <button
+                                  type="button"
+                                  className="block"
+                                  onClick={() =>
+                                    setLightbox({
+                                      url: fullUrl,
+                                      label: `${row.slip_number} ${slot.code.toUpperCase()}`,
+                                    })
+                                  }
+                                >
+                                  <img
+                                    src={url}
+                                    alt=""
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="h-16 w-[4.5rem] rounded object-cover bg-slate-800 border border-slate-700"
+                                    onError={(e) => {
+                                      if (fullUrl && e.currentTarget.src !== fullUrl) {
+                                        e.currentTarget.src = fullUrl;
+                                      }
+                                    }}
+                                  />
+                                </button>
+                                <RemovePhotoButton
+                                  disabled={busy || imagesLocked}
+                                  onConfirm={() => removeTripPhoto(row, slot, incoming)}
                                 />
-                              </button>
+                              </div>
                             ) : (
                               <div className="flex flex-col items-center gap-1">
                                 <div className="h-16 w-[4.5rem] rounded bg-slate-800/80 border border-dashed border-slate-700" />
@@ -1380,14 +1425,12 @@ export default function BulkPhotoUpload() {
                       {item.error && <p className="text-red-300">{item.error}</p>}
                     </td>
                     <td className="p-3">
-                      <button
-                        type="button"
-                        className="text-xs text-slate-400 hover:text-slate-200"
+                      <RemovePhotoButton
+                        className="text-xs"
                         disabled={busy || imagesLocked}
-                        onClick={() => removeFile(item.fileId)}
-                      >
-                        Remove
-                      </button>
+                        idleLabel="Remove"
+                        onConfirm={() => removeFile(item.fileId)}
+                      />
                     </td>
                   </tr>
                 );

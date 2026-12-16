@@ -348,6 +348,22 @@ export const api = {
     });
   },
 
+  /** Clear one or more camera slots on a remote trip (S3 + DB + PC edit command). */
+  clearRemoteTripPhotos(id, slots) {
+    return request(`/remote-trips/${encodeURIComponent(id)}/clear-photos`, {
+      method: 'POST',
+      body: JSON.stringify({ slots }),
+    });
+  },
+
+  /** Clear camera slots on a report slip (mirror / remote_trips + PC edit command). */
+  clearReportPhotos(slip, slots) {
+    return request(`/reports/${encodeURIComponent(slip)}/clear-photos`, {
+      method: 'POST',
+      body: JSON.stringify({ slots }),
+    });
+  },
+
   resyncRemoteTrip(id) {
     return request(`/remote-trips/${encodeURIComponent(id)}/resync`, {
       method: 'POST',

@@ -272,6 +272,33 @@ async function performClosedReportUpdate(data = {}) {
     }
   }
 
+  if (Array.isArray(data.clearPhotoSlots) && data.clearPhotoSlots.length) {
+    let snapshots = updates.camera_snapshots ?? txn.camera_snapshots;
+    for (const item of data.clearPhotoSlots.slice(0, 6)) {
+      const slot = Number(item?.slot);
+      const passRaw = String(item?.pass || '').trim().toLowerCase();
+      const pass = passRaw === 'arrival' ? 'arrival' : passRaw === 'departure' ? 'departure' : '';
+      if (!pass || !Number.isFinite(slot) || slot < 1 || slot > 3) continue;
+      const col = `${pass}_photo_${slot}`;
+      // Idempotent: still scrub camera_snapshots / legacy paths when column already empty.
+      updates[col] = null;
+      const workingRow = {
+        ...txn,
+        ...updates,
+        camera_snapshots: snapshots,
+      };
+      const existing = existingPassSnapshots(workingRow, vehicleType, pass).filter(
+        (snap) => cameraSlotFromId(snap?.id) !== slot,
+      );
+      snapshots = setPassSnapshots(snapshots, vehicleType, pass, existing);
+      updates.camera_snapshots = snapshots;
+      if (slot === 1) {
+        if (pass === 'departure') updates.image_path = null;
+        else if (!isHywa(vehicleType)) updates.tare_image_path = null;
+      }
+    }
+  }
+
   if (Array.isArray(data.photoS3Keys) && data.photoS3Keys.length) {
     const S3Service = require('./S3Service');
     const { getCameraImagePath } = require('../utils/fileStorage');

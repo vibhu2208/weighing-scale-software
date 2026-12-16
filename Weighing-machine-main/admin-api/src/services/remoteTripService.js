@@ -3,7 +3,11 @@
 const { markReservationUsed, findWeighbridgeConflict } = require('./slipReservationService');
 const { getList } = require('./settingsService');
 const { getSiteId, getPool } = require('../db');
-const { preferLastWritePhotoKey } = require('./adminPhotoKeys');
+const {
+  preferLastWritePhotoKey,
+  CLEARED_PHOTO_MARKER,
+  isClearedPhotoMarker,
+} = require('./adminPhotoKeys');
 
 const ALLOWED_VEHICLE_TYPES = ['HYWA', 'TRUCK', 'TANKER', 'CONTAINER'];
 const PLATE_RE = /^[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{3,4}$/;
@@ -1690,6 +1694,225 @@ async function attachPhotos(queryFn, id, photoS3Keys = []) {
   return trip;
 }
 
+const PHOTO_CLEAR_COLS = new Set([
+  'arrival_photo_1',
+  'arrival_photo_2',
+  'arrival_photo_3',
+  'departure_photo_1',
+  'departure_photo_2',
+  'departure_photo_3',
+]);
+
+/** Normalize [{ pass, slot }] into arrival_photo_N / departure_photo_N column names. */
+function normalizeClearPhotoColumns(clearSlots = []) {
+  const cols = new Set();
+  const list = Array.isArray(clearSlots) ? clearSlots.slice(0, 6) : [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const slot = Number(item.slot);
+    const passRaw = String(item.pass || '').trim().toLowerCase();
+    const pass =
+      passRaw === 'arrival' || passRaw === 'a' || passRaw === 'ac'
+        ? 'arrival'
+        : passRaw === 'departure' || passRaw === 'd' || passRaw === 'dc'
+          ? 'departure'
+          : '';
+    if (!pass || !Number.isFinite(slot) || slot < 1 || slot > 3) continue;
+    const col = `${pass}_photo_${slot}`;
+    if (PHOTO_CLEAR_COLS.has(col)) cols.add(col);
+  }
+  return [...cols];
+}
+
+/**
+ * Delete every S3 object for the given photo columns on a slip so hydrate/recover
+ * cannot resurrect a cleared camera slot from leftover versioned keys.
+ */
+async function deleteS3ObjectsForPhotoColumns(slipNumber, columns = []) {
+  const slip = String(slipNumber || '').trim();
+  const cols = [...new Set((columns || []).filter((c) => PHOTO_CLEAR_COLS.has(c)))];
+  if (!slip || !cols.length) return { deleted: [] };
+
+  const {
+    isConfigured,
+    listKeys,
+    deleteObject,
+    inferPhotoFieldFromKey,
+    remoteTripPhotoThumbKeyFromKey,
+    mirrorAdminPhotoThumbKeyFromKey,
+  } = require('./s3Presign');
+  if (!isConfigured()) return { deleted: [] };
+
+  const fieldSet = new Set(cols);
+  const prefixes = [`remote-trips/${slip}/`];
+  try {
+    const { siteIdAliases } = require('../siteId');
+    for (const site of siteIdAliases(getSiteId())) {
+      prefixes.push(`sites/${site}/mirror/${slip}/`);
+    }
+  } catch (_e) {
+    prefixes.push(`sites/${getSiteId()}/mirror/${slip}/`);
+  }
+
+  const toDelete = new Set();
+  for (const prefix of prefixes) {
+    // Higher cap so versioned leftovers beyond the first page still get swept.
+    // eslint-disable-next-line no-await-in-loop
+    const keys = await listKeys(prefix, 200);
+    for (const key of keys) {
+      const field = inferPhotoFieldFromKey(key);
+      if (field && fieldSet.has(field)) toDelete.add(key);
+    }
+  }
+
+  const deleted = [];
+  for (const key of toDelete) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await deleteObject(key);
+      deleted.push(key);
+      const thumb =
+        remoteTripPhotoThumbKeyFromKey(key) || mirrorAdminPhotoThumbKeyFromKey(key);
+      if (thumb && thumb !== key) {
+        // eslint-disable-next-line no-await-in-loop
+        await deleteObject(thumb);
+      }
+    } catch (err) {
+      console.warn('[remoteTrip] photo S3 delete failed', { key, message: err.message });
+    }
+  }
+  return { deleted };
+}
+
+/**
+ * Clear one or more camera slots on remote_trips + transactions_mirror and
+ * remove matching S3 objects so admin list/hydrate cannot restore them.
+ */
+async function clearPhotos(queryFn, id, clearSlots = [], options = {}) {
+  await ensureUpdatedAtColumn(queryFn);
+  const row = await getRemoteTrip(queryFn, id);
+  if (!row) {
+    const err = new Error('Remote trip not found');
+    err.status = 404;
+    throw err;
+  }
+
+  const cols = normalizeClearPhotoColumns(clearSlots);
+  if (!cols.length) {
+    const err = new Error('slots required (pass arrival|departure + slot 1-3)');
+    err.status = 400;
+    throw err;
+  }
+
+  const siteId = options.siteId || getSiteId();
+  const slip = String(row.slip_number || '').trim();
+
+  if (slip) {
+    try {
+      await deleteS3ObjectsForPhotoColumns(slip, cols);
+    } catch (err) {
+      console.warn('[remoteTrip] clear photo S3 sweep failed', err.message);
+    }
+  }
+
+  try {
+    const { clearPdfFingerprints } = require('./pdfContentCache');
+    if (slip) await clearPdfFingerprints(queryFn, slip, siteId);
+  } catch (err) {
+    console.warn('[remoteTrip] clear pdf fingerprints failed', err.message);
+  }
+
+  // Tombstone (not NULL) so PC mirror push cannot COALESCE-fill the slot from
+  // local files before edit_report clearPhotoSlots lands.
+  const sets = [
+    ...cols.map((c, i) => `${c} = $${i + 2}`),
+    'updated_at = now()',
+  ];
+  const res = await queryFn(
+    `UPDATE remote_trips SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
+    [id, ...cols.map(() => CLEARED_PHOTO_MARKER)],
+  );
+  const trip = res.rows[0] || row;
+
+  if (slip) {
+    const mirrorSets = cols.map((c, i) => `${c} = $${i + 3}`);
+    try {
+      await queryFn(
+        `UPDATE transactions_mirror
+         SET ${mirrorSets.join(', ')}, updated_at = now()
+         WHERE site_id = $1 AND UPPER(slip_number) = UPPER($2)`,
+        [siteId, slip, ...cols.map(() => CLEARED_PHOTO_MARKER)],
+      );
+    } catch (err) {
+      console.warn('[remoteTrip] mirror photo clear failed', err.message);
+    }
+  }
+
+  // API consumers expect empty slots, not the tombstone string.
+  if (trip) {
+    for (const col of cols) {
+      if (isClearedPhotoMarker(trip[col])) trip[col] = null;
+    }
+  }
+  return trip;
+}
+
+/**
+ * Clear photo slots for a report slip (mirror first; remote_trips when present).
+ * Used by Report Edit when the row may only exist in transactions_mirror.
+ */
+async function clearReportPhotos(queryFn, slipNumber, clearSlots = [], options = {}) {
+  const slip = String(slipNumber || '').trim();
+  if (!slip) {
+    const err = new Error('Slip number required');
+    err.status = 400;
+    throw err;
+  }
+  const cols = normalizeClearPhotoColumns(clearSlots);
+  if (!cols.length) {
+    const err = new Error('slots required (pass arrival|departure + slot 1-3)');
+    err.status = 400;
+    throw err;
+  }
+
+  const siteId = options.siteId || getSiteId();
+  const rt = await queryFn(
+    `SELECT id FROM remote_trips WHERE UPPER(slip_number) = UPPER($1) LIMIT 1`,
+    [slip],
+  );
+  if (rt.rows[0]?.id) {
+    const trip = await clearPhotos(queryFn, rt.rows[0].id, clearSlots, { siteId });
+    return { slip_number: slip, trip, remoteTripId: rt.rows[0].id, columns: cols };
+  }
+
+  try {
+    await deleteS3ObjectsForPhotoColumns(slip, cols);
+  } catch (err) {
+    console.warn('[remoteTrip] report clear S3 sweep failed', err.message);
+  }
+  try {
+    const { clearPdfFingerprints } = require('./pdfContentCache');
+    await clearPdfFingerprints(queryFn, slip, siteId);
+  } catch (err) {
+    console.warn('[remoteTrip] clear pdf fingerprints failed', err.message);
+  }
+
+  const mirrorSets = cols.map((c, i) => `${c} = $${i + 3}`);
+  const mirror = await queryFn(
+    `UPDATE transactions_mirror
+     SET ${mirrorSets.join(', ')}, updated_at = now()
+     WHERE site_id = $1 AND UPPER(slip_number) = UPPER($2)
+     RETURNING slip_number`,
+    [siteId, slip, ...cols.map(() => CLEARED_PHOTO_MARKER)],
+  );
+  if (!mirror.rows[0]) {
+    const err = new Error('Report not found');
+    err.status = 404;
+    throw err;
+  }
+  return { slip_number: slip, trip: null, remoteTripId: null, columns: cols };
+}
+
 const PUSH_MAX_TRIPS = 200;
 
 /**
@@ -2033,6 +2256,9 @@ module.exports = {
   getRemoteTrip,
   getRemoteTripsByIds,
   attachPhotos,
+  clearPhotos,
+  clearReportPhotos,
+  normalizeClearPhotoColumns,
   pushRemoteTrips,
   resyncRemoteTrip,
   cancelRemoteTrip,

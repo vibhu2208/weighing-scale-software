@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { reportEditBackLabel, reportEditBackPath } from '../lib/reportsListState.js';
 import { api } from '../api/client.js';
+import RemovePhotoButton from '../components/RemovePhotoButton.jsx';
 import { fmtDate, fmtKg, toDatetimeLocalValue } from '../lib/format.js';
 import blankPhotoUrl from '../assets/blank-photo.png';
 
@@ -47,10 +48,12 @@ function PhotoSlot({
   onFileChange,
   onUseBlankImage,
   onViewImage,
+  onRemoveImage,
   disabled,
 }) {
   const displayUrl = previewUrl || existingUrl || '';
   const canView = isSafeImageUrl(displayUrl);
+  const canRemove = Boolean(previewUrl || existingUrl);
   return (
     <div>
       <label className="text-xs text-slate-500">{title}</label>
@@ -93,6 +96,13 @@ function PhotoSlot({
           </div>
         )}
       </div>
+      {canRemove && (
+        <RemovePhotoButton
+          className="mt-1"
+          disabled={disabled}
+          onConfirm={() => onRemoveImage?.(pass, slot)}
+        />
+      )}
     </div>
   );
 }
@@ -223,6 +233,46 @@ export default function ReportEdit() {
       onPhotoFileChange(pass, slot, file);
     } catch (err) {
       setError(err.message);
+    }
+  }
+
+  async function onRemoveImage(pass, slot) {
+    const key = photoKey(pass, slot);
+    const hadPending = Boolean(photos[key] || previews[key]);
+    setError('');
+    setMessage('');
+
+    // Discard an unsaved local selection without hitting the API.
+    if (hadPending) {
+      onPhotoFileChange(pass, slot, null);
+      setMessage(`Cleared selected ${pass} camera ${slot} image.`);
+      return;
+    }
+
+    const column = `${pass}_photo_${slot}`;
+    if (!report?.[column] && !report?.[`${column}_url`]) {
+      setMessage(`No ${pass} camera ${slot} image to remove.`);
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await api.clearReportPhotos(slip, [{ pass, slot }]);
+      setReport((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev };
+        next[column] = null;
+        next[`${column}_url`] = null;
+        next[`${column}_thumb_url`] = null;
+        return next;
+      });
+      setMessage(
+        `Removed ${pass} camera ${slot} image. Weighbridge PC will clear it on the next sync.`,
+      );
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -518,6 +568,7 @@ export default function ReportEdit() {
                     previewUrl={previews[photoKey(pass, slot)]}
                     onFileChange={onPhotoFileChange}
                     onUseBlankImage={onUseBlankImage}
+                    onRemoveImage={onRemoveImage}
                     onViewImage={({ url }) =>
                       openLightbox({
                         url,

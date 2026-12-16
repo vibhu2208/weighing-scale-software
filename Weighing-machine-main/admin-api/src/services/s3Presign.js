@@ -6,6 +6,7 @@ const {
   HeadObjectCommand,
   PutObjectCommand,
   CopyObjectCommand,
+  DeleteObjectCommand,
   ListObjectsV2Command,
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
@@ -224,6 +225,25 @@ async function listKeys(prefix, maxKeys = 40) {
   }
 }
 
+/** Best-effort delete; missing keys are success. */
+async function deleteObject(key) {
+  const k = String(key || '').trim();
+  if (!isConfigured() || !k) return false;
+  try {
+    await getClient().send(
+      new DeleteObjectCommand({
+        Bucket: getBucket(),
+        Key: k,
+      }),
+    );
+    return true;
+  } catch (err) {
+    const status = err?.$metadata?.httpStatusCode;
+    if (status === 404 || err?.name === 'NotFound' || err?.name === 'NoSuchKey') return false;
+    throw err;
+  }
+}
+
 function inferPhotoFieldFromKey(s3Key) {
   const base = String(s3Key || '')
     .split('/')
@@ -271,6 +291,7 @@ module.exports = {
   presignPut,
   objectExists,
   listKeys,
+  deleteObject,
   inferPhotoFieldFromKey,
   putObject,
   copyObject,

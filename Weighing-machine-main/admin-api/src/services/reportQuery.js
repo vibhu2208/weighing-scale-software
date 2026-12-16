@@ -5,13 +5,14 @@ const { siteIdAliases } = require('../siteId');
 /** Stored generated column (ensurePerfSchema / 004_perf_indexes.sql) — keeps date index usable. */
 const REPORT_DATE_SQL = `report_date`;
 
+/** Count real photo keys only — ignore intentional clear tombstones. */
 const PHOTO_SCORE_SQL = `(
-  (NULLIF(BTRIM(COALESCE(arrival_photo_1, '')), '') IS NOT NULL)::int +
-  (NULLIF(BTRIM(COALESCE(arrival_photo_2, '')), '') IS NOT NULL)::int +
-  (NULLIF(BTRIM(COALESCE(arrival_photo_3, '')), '') IS NOT NULL)::int +
-  (NULLIF(BTRIM(COALESCE(departure_photo_1, '')), '') IS NOT NULL)::int +
-  (NULLIF(BTRIM(COALESCE(departure_photo_2, '')), '') IS NOT NULL)::int +
-  (NULLIF(BTRIM(COALESCE(departure_photo_3, '')), '') IS NOT NULL)::int
+  (NULLIF(BTRIM(COALESCE(NULLIF(LOWER(BTRIM(COALESCE(arrival_photo_1, ''))), 'cleared'), '')), '') IS NOT NULL)::int +
+  (NULLIF(BTRIM(COALESCE(NULLIF(LOWER(BTRIM(COALESCE(arrival_photo_2, ''))), 'cleared'), '')), '') IS NOT NULL)::int +
+  (NULLIF(BTRIM(COALESCE(NULLIF(LOWER(BTRIM(COALESCE(arrival_photo_3, ''))), 'cleared'), '')), '') IS NOT NULL)::int +
+  (NULLIF(BTRIM(COALESCE(NULLIF(LOWER(BTRIM(COALESCE(departure_photo_1, ''))), 'cleared'), '')), '') IS NOT NULL)::int +
+  (NULLIF(BTRIM(COALESCE(NULLIF(LOWER(BTRIM(COALESCE(departure_photo_2, ''))), 'cleared'), '')), '') IS NOT NULL)::int +
+  (NULLIF(BTRIM(COALESCE(NULLIF(LOWER(BTRIM(COALESCE(departure_photo_3, ''))), 'cleared'), '')), '') IS NOT NULL)::int
 )`;
 
 function buildWhere(siteId, filters = {}) {

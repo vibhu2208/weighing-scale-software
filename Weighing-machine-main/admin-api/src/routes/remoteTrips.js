@@ -11,6 +11,8 @@ const {
   getRemoteTrip,
   getRemoteTripsByIds,
   attachPhotos,
+  clearPhotos,
+  isParkedFromPc,
   pushRemoteTrips,
   resyncRemoteTrip,
   cancelRemoteTrip,
@@ -67,9 +69,15 @@ async function mapPool(items, limit, fn) {
 
 async function attachTripMedia(row) {
   if (!row) return row;
+  const { effectivePhotoKey } = require('../services/adminPhotoKeys');
   const out = { ...row };
-  out.has_photos = PHOTO_COLS.some((c) => Boolean(out[c]));
-  if (!isConfigured()) return out;
+  out.has_photos = PHOTO_COLS.some((c) => Boolean(effectivePhotoKey(out[c])));
+  if (!isConfigured()) {
+    for (const col of PHOTO_COLS) {
+      if (!effectivePhotoKey(out[col])) out[col] = null;
+    }
+    return out;
+  }
 
   const tasks = [];
   if (out.report_s3_key) {
@@ -84,8 +92,12 @@ async function attachTripMedia(row) {
     );
   }
   for (const col of PHOTO_COLS) {
-    if (!out[col]) continue;
-    const fullKey = out[col];
+    const fullKey = effectivePhotoKey(out[col]);
+    if (!fullKey) {
+      out[col] = null;
+      continue;
+    }
+    out[col] = fullKey;
     const thumbKey = thumbKeyFromPhotoKey(fullKey);
     tasks.push(
       (async () => {
@@ -462,6 +474,39 @@ router.patch('/:id/photos', async (req, res) => {
     return res.json({ ok: true, trip });
   } catch (err) {
     return res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+router.post('/:id/clear-photos', async (req, res) => {
+  try {
+    const slots = req.body?.slots || req.body?.clearPhotoSlots || [];
+    const trip = await clearPhotos(query, req.params.id, slots, { siteId: getSiteId() });
+    let localEditQueued = false;
+    // Held / future-out trips are not on the PC yet — cloud clear is enough.
+    if (
+      trip?.slip_number &&
+      Array.isArray(slots) &&
+      slots.length &&
+      !isParkedFromPc(trip)
+    ) {
+      await createCommand({
+        type: 'edit_report',
+        payload: {
+          slipNumber: trip.slip_number,
+          clearPhotoSlots: slots,
+        },
+        createdBy: req.user?.email,
+      });
+      localEditQueued = true;
+    }
+    return res.json({
+      ok: true,
+      trip: await attachTripMedia(trip),
+      localEditQueued,
+    });
+  } catch (err) {
+    const status = err.status || (/not found/i.test(err.message) ? 404 : 400);
+    return res.status(status).json({ ok: false, error: err.message });
   }
 });
 

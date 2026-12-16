@@ -11,6 +11,23 @@
  * Create-images remote-trips/… keys.
  */
 
+/**
+ * Non-empty tombstone so PC mirror push COALESCE cannot refill a cleared slot,
+ * while hydrate/recover treat it as empty (no S3 resurrect).
+ */
+const CLEARED_PHOTO_MARKER = 'cleared';
+
+function isClearedPhotoMarker(key) {
+  return String(key || '').trim().toLowerCase() === CLEARED_PHOTO_MARKER;
+}
+
+/** Display / attach helpers: cleared markers are not real photo keys. */
+function effectivePhotoKey(key) {
+  const raw = String(key || '').trim();
+  if (!raw || isClearedPhotoMarker(raw)) return null;
+  return raw;
+}
+
 function isVersionedAdminMirrorKey(key) {
   return /sites\/[^/]+\/mirror\/[^/]+\/(arrival|departure)_cam-[1-3]-[a-z0-9]+\.jpe?g$/i.test(
     String(key || ''),
@@ -62,8 +79,19 @@ function parseTs(value) {
  * }} [opts]
  */
 function preferLastWritePhotoKey(remoteKey, mirrorKey, opts = {}) {
-  const remote = String(remoteKey || '').trim() || null;
-  const mirror = String(mirrorKey || '').trim() || null;
+  const remoteRaw = String(remoteKey || '').trim() || null;
+  const mirrorRaw = String(mirrorKey || '').trim() || null;
+  // Tombstones: keep clear when both sides agree / the other is empty.
+  // A real key on either side wins so re-attach after clear is not blocked.
+  if (isClearedPhotoMarker(remoteRaw) && isClearedPhotoMarker(mirrorRaw)) {
+    return CLEARED_PHOTO_MARKER;
+  }
+  if (isClearedPhotoMarker(remoteRaw) && !mirrorRaw) return CLEARED_PHOTO_MARKER;
+  if (isClearedPhotoMarker(mirrorRaw) && !remoteRaw) return CLEARED_PHOTO_MARKER;
+  if (isClearedPhotoMarker(remoteRaw)) return mirrorRaw;
+  if (isClearedPhotoMarker(mirrorRaw)) return remoteRaw;
+  const remote = remoteRaw;
+  const mirror = mirrorRaw;
   if (opts.slipChanged) return mirror || remote;
   if (!remote && !mirror) return null;
   if (!remote) return mirror;
@@ -123,6 +151,9 @@ function pickNewestPhotoKey(keys) {
 }
 
 module.exports = {
+  CLEARED_PHOTO_MARKER,
+  isClearedPhotoMarker,
+  effectivePhotoKey,
   isVersionedAdminMirrorKey,
   isStableWeighbridgeMirrorKey,
   isVersionedRemoteTripKey,

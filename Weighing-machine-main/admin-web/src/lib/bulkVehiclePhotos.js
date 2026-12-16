@@ -32,7 +32,10 @@ export function parseVehiclePhotoName(filename) {
 }
 
 export function tripPhotoFilled(trip, pass, slot) {
-  return Boolean(trip?.[`${pass}_photo_${slot}`]);
+  const key = String(trip?.[`${pass}_photo_${slot}`] || '').trim();
+  // Match admin-api cleared tombstone — treat as empty for UI counts.
+  if (!key || key.toLowerCase() === 'cleared') return false;
+  return true;
 }
 
 export function tripPhotoUrl(trip, pass, slot) {

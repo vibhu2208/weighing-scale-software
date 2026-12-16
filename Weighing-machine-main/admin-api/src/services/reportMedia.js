@@ -15,6 +15,8 @@ const {
   pickNewestPhotoKey,
   photoKeyWriteTime,
   isVersionedAdminMirrorKey,
+  isClearedPhotoMarker,
+  effectivePhotoKey,
 } = require('./adminPhotoKeys');
 const { clearPdfFingerprints } = require('./pdfContentCache');
 
@@ -131,6 +133,8 @@ function shouldReplacePhotoKey(currentKey, discoveredKey) {
   const current = String(currentKey || '').trim();
   const next = String(discoveredKey || '').trim();
   if (!next) return false;
+  // Never resurrect a slot the admin intentionally cleared.
+  if (isClearedPhotoMarker(current)) return false;
   if (!current) return true;
   if (current === next) return false;
   const curTs = photoKeyWriteTime(current);
@@ -228,6 +232,7 @@ async function hydratePhotoKeys(row, options = {}) {
     try {
       const discovered = await discoverNewestPhotoKeys(out.slip_number);
       for (const field of PHOTO_FIELDS) {
+        if (isClearedPhotoMarker(out[field])) continue;
         const next = discovered[field];
         if (shouldReplacePhotoKey(out[field], next)) {
           recovered[field] = next;
@@ -245,8 +250,11 @@ async function hydratePhotoKeys(row, options = {}) {
   if (verifyExists && isConfigured()) {
     await Promise.all(
       PHOTO_FIELDS.map(async (field) => {
-        const key = out[field];
-        if (!key) return;
+        const key = effectivePhotoKey(out[field]);
+        if (!key) {
+          if (isClearedPhotoMarker(out[field])) out[field] = null;
+          return;
+        }
         try {
           if (!(await objectExists(key))) out[field] = null;
         } catch {
@@ -278,6 +286,7 @@ async function recoverPhotoKeysFromS3(row, options = {}) {
   try {
     const discovered = await discoverNewestPhotoKeys(out.slip_number);
     for (const field of PHOTO_FIELDS) {
+      if (isClearedPhotoMarker(out[field])) continue;
       const next = discovered[field];
       if (shouldReplacePhotoKey(out[field], next) || (!out[field] && next)) {
         recovered[field] = next;
@@ -304,8 +313,11 @@ async function attachMediaUrls(row) {
   const out = { ...hydrated };
   await Promise.all(
     PHOTO_FIELDS.map(async (field) => {
-      const key = out[field];
-      if (!key) return;
+      const key = effectivePhotoKey(out[field]);
+      if (!key) {
+        out[field] = null;
+        return;
+      }
       try {
         out[`${field}_url`] = await presignGet(key);
       } catch {
