@@ -98,7 +98,11 @@ test('report edit paths encode slips and only accept allowlisted from paths', ()
   );
   assert.equal(
     reportEditPath('WB1234', { from: '/bulk-photos?day=today' }),
-    '/reports/WB1234/edit?from=%2Fbulk-photos%3Fday%3Dtoday',
+    '/reports/WB1234/edit?from=%2Fbulk-photos',
+  );
+  assert.equal(
+    reportEditPath('WB1234', { from: '/bulk-photos?day=yesterday&destination=GHAZIABAD&junk=1' }),
+    '/reports/WB1234/edit?from=%2Fbulk-photos%3Fday%3Dyesterday%26destination%3DGHAZIABAD',
   );
   assert.equal(reportEditPath('WB1234', { from: '//evil.example' }), '/reports/WB1234/edit');
   assert.equal(reportEditPath('WB1234', { from: 'https://evil.example' }), '/reports/WB1234/edit');
@@ -117,6 +121,10 @@ test('report edit back prefers safe from and ignores it for Reports filters', ()
   );
   assert.equal(reportEditBackLabel('from=%2Fplan-gaps%2Ffill'), '← Back');
   assert.equal(reportEditBackPath('from=%2Fbulk-photos'), '/bulk-photos');
+  assert.equal(
+    reportEditBackPath('from=%2Fbulk-photos%3Fday%3Dyesterday%26destination%3DGHAZIABAD%26x%3D1'),
+    '/bulk-photos?day=yesterday&destination=GHAZIABAD',
+  );
   assert.equal(reportEditBackLabel('from=%2Fbulk-photos'), '← Back');
   assert.equal(
     reportEditBackPath('period=today&status=CLOSED&from=%2F%2Fevil'),

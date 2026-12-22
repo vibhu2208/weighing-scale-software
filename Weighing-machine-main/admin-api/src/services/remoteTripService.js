@@ -483,7 +483,12 @@ async function releaseSlipIfLocallyRemapped(queryFn, slipNumber, siteId = getSit
   }
 
   // Synced remote trip, but slip no longer exists in mirror at all → stale blocker.
-  if (existing.synced_to_local && !syncedWithinMirrorGrace(existing)) {
+  // Held trips are parked on purpose and must stay visible to every admin panel.
+  if (
+    existing.synced_to_local &&
+    !isHeldForPush(existing) &&
+    !syncedWithinMirrorGrace(existing)
+  ) {
     const mirrorBySlip = await queryFn(
       `SELECT local_id FROM transactions_mirror
        WHERE site_id = $1 AND UPPER(slip_number) = $2
@@ -584,7 +589,30 @@ async function ensureHoldForPushColumn(queryFn) {
       `ALTER TABLE remote_trips ADD COLUMN IF NOT EXISTS hold_for_push BOOLEAN NOT NULL DEFAULT false`,
     ]);
   }
+  await ensureHoldNotifyTrigger(queryFn);
   holdForPushColumnReady = true;
+}
+
+let holdNotifyTriggerReady = false;
+/** Do not wake the weighbridge PC while a trip is still waiting for Push / Sync. */
+async function ensureHoldNotifyTrigger(queryFn) {
+  if (holdNotifyTriggerReady) return;
+  const q = queryFn || require('../db').query;
+  await q(`
+    CREATE OR REPLACE FUNCTION remote_trips_notify()
+    RETURNS TRIGGER
+    LANGUAGE plpgsql
+    AS $fn$
+    BEGIN
+      IF COALESCE(NEW.hold_for_push, false) THEN
+        RETURN NEW;
+      END IF;
+      PERFORM pg_notify('new_remote_trip', NEW.id::text);
+      RETURN NEW;
+    END;
+    $fn$;
+  `);
+  holdNotifyTriggerReady = true;
 }
 
 let updatedAtColumnReady = false;
@@ -1163,6 +1191,7 @@ async function reconcileRemoteTripsFromMirror(queryFn, siteId = getSiteId()) {
   const remotes = await queryFn(
     `SELECT * FROM remote_trips
      WHERE synced_to_local = true
+       AND COALESCE(hold_for_push, false) = false
      ORDER BY created_at DESC`,
   );
 
@@ -1237,7 +1266,7 @@ async function reconcileRemoteTripsFromMirror(queryFn, siteId = getSiteId()) {
       }
 
       if (!mirror) {
-        if (syncedWithinMirrorGrace(rt)) continue;
+        if (isHeldForPush(rt) || syncedWithinMirrorGrace(rt)) continue;
         await queryFn(`DELETE FROM remote_trips WHERE id = $1`, [rt.id]);
         deleted += 1;
         console.log('[remoteTrip] removed stale remote_trips row (not in local mirror)', {
@@ -1565,6 +1594,9 @@ async function listRemoteTrips(queryFn, filters = {}) {
 
   const from = readIsoBound(filters.from);
   const to = readIsoBound(filters.to);
+  // Day lists follow the weigh date. Filling yesterday's slips this morning must
+  // not move those rows onto today. Held trips are loaded separately so they
+  // stay visible for Push / Sync without changing stored dates.
   if (from) {
     clauses.push(`COALESCE(timestamp_in, created_at) >= $${idx}`);
     params.push(from);
@@ -2287,6 +2319,7 @@ module.exports = {
   ensureProtectCreateImagePhotos,
   ensureUpdatedAtColumn,
   ensureHoldForPushColumn,
+  ensureHoldNotifyTrigger,
   isHeldForPush,
   isHeldUntilOutTime,
   isParkedFromPc,

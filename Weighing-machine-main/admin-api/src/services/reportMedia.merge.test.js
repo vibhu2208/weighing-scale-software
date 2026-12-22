@@ -57,3 +57,35 @@ test('merge: later Create images version beats older Report Edit', () => {
     `remote-trips/WB0001/arrival_cam-1-${newer.toString(36)}aaaa.jpg`,
   );
 });
+
+test('merge: keeps remote hold/sync identity so other admin panels can push', () => {
+  const remote = {
+    id: 'rt-hold-1',
+    slip_number: 'WB0001',
+    local_id: null,
+    created_at: '2026-12-20T04:00:00.000Z',
+    synced_to_local: true,
+    synced_at: null,
+    hold_for_push: true,
+    release_at: null,
+    truck_number: 'HR58E3515',
+  };
+  const mirror = {
+    id: 'mirror-row',
+    slip_number: 'WB0001',
+    local_id: 'rt-hold-1',
+    created_at: '2026-12-20T04:00:01.000Z',
+    truck_number: 'HR58E3515',
+    ticket_status: 'CLOSED',
+  };
+
+  const merged = mergeRemoteWithMirror(remote, mirror);
+  assert.equal(merged.id, 'rt-hold-1');
+  assert.equal(merged.local_id, null);
+  assert.equal(merged.created_at, '2026-12-20T04:00:00.000Z');
+  assert.equal(merged.hold_for_push, true);
+  assert.equal(merged.synced_to_local, true);
+  assert.equal(merged.synced_at, null);
+  assert.equal(merged.release_at, null);
+  assert.equal(merged.truck_number, 'HR58E3515');
+});

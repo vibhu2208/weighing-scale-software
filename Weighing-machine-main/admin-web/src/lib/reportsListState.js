@@ -1,3 +1,5 @@
+import { bulkPhotosListPath, parseBulkPhotosSearch } from './bulkPhotosListState.js';
+
 /**
  * Reports list filters live in the URL so Edit → Back restores them,
  * while a sidebar click on /reports (no query) returns to defaults.
@@ -114,6 +116,9 @@ export function isSafeReportEditFrom(path) {
 function normalizeReportEditFrom(path) {
   const url = new URL(String(path || '').trim(), 'https://app.local');
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  if (pathname === '/bulk-photos') {
+    return bulkPhotosListPath(parseBulkPhotosSearch(url.search));
+  }
   return `${pathname}${url.search}`;
 }
 

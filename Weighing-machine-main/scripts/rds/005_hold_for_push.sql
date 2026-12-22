@@ -8,3 +8,17 @@ ALTER TABLE remote_trips
 CREATE INDEX IF NOT EXISTS idx_remote_trips_hold_for_push
   ON remote_trips (created_at)
   WHERE hold_for_push = true;
+
+-- Keep held trips admin-only: do not notify the weighbridge until Push / Sync.
+CREATE OR REPLACE FUNCTION remote_trips_notify()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF COALESCE(NEW.hold_for_push, false) THEN
+    RETURN NEW;
+  END IF;
+  PERFORM pg_notify('new_remote_trip', NEW.id::text);
+  RETURN NEW;
+END;
+$$;

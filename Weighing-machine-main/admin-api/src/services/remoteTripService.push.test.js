@@ -81,6 +81,9 @@ function mockPushQuery(rowsById) {
         ],
       };
     }
+    if (/CREATE OR REPLACE FUNCTION remote_trips_notify/i.test(sql)) {
+      return { rows: [] };
+    }
     if (/WHERE id = ANY/i.test(sql)) {
       const ids = params[0] || [];
       return { rows: ids.map((id) => rowsById.get(id)).filter(Boolean) };

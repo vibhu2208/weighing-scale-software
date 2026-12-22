@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client.js';
 import Badge from '../components/Badge.jsx';
@@ -200,9 +200,12 @@ function FillListsConfigModal({ open, vehicles, destinations, onClose, onSaved }
   const [uploadingStill, setUploadingStill] = useState('');
   const [stillPreviews, setStillPreviews] = useState({});
   const [stillLightbox, setStillLightbox] = useState(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) return;
     setDraftVehicles(normalizeFillVehicles(vehicles));
     setDraftDestinations(normalizeFillDestinations(destinations));
     setVehicleInput('');
@@ -999,7 +1002,7 @@ export default function FillBlockedSlips() {
       });
       setLists(out);
     } catch {
-      setLists(null);
+      // Keep the last good lists so a failed poll cannot wipe fill defaults.
     }
   }, []);
 
@@ -1079,6 +1082,14 @@ export default function FillBlockedSlips() {
   useEffect(() => {
     loadLists();
   }, [loadLists]);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (document.visibilityState !== 'visible' || configOpen) return;
+      loadLists();
+    }, 30_000);
+    return () => clearInterval(id);
+  }, [loadLists, configOpen]);
 
   useEffect(() => {
     if (!rows.length || !vehiclePlates.length) {

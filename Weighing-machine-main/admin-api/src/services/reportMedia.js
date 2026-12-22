@@ -77,7 +77,16 @@ function mergeRemoteWithMirror(remote, mirror) {
   const merged = {
     ...remote,
     ...mirror,
+    // Mirror rows reuse some column names (id, local_id, created_at) and do not
+    // store push/sync flags. Always keep remote_trips identity and hold state so
+    // every admin panel sees the same Push / Sync status.
     id: remote.id,
+    local_id: remote.local_id,
+    created_at: remote.created_at,
+    synced_to_local: remote.synced_to_local,
+    synced_at: remote.synced_at,
+    hold_for_push: remote.hold_for_push,
+    release_at: remote.release_at,
     report_gross_content_fp: remote.report_gross_content_fp,
     report_gross_s3_key: remote.report_gross_s3_key,
     report_content_fp: remote.report_content_fp || mirror.report_content_fp,

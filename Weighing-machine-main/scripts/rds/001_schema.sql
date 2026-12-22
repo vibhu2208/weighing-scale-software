@@ -105,8 +105,12 @@ CREATE TABLE IF NOT EXISTS remote_trips (
   mcg_error         TEXT,
   mcg_sent_at       TIMESTAMPTZ,
 
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  hold_for_push     BOOLEAN NOT NULL DEFAULT false
 );
+
+ALTER TABLE remote_trips
+  ADD COLUMN IF NOT EXISTS hold_for_push BOOLEAN NOT NULL DEFAULT false;
 
 CREATE INDEX IF NOT EXISTS idx_remote_trips_pending
   ON remote_trips (created_at)
@@ -137,6 +141,9 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
 BEGIN
+  IF COALESCE(NEW.hold_for_push, false) THEN
+    RETURN NEW;
+  END IF;
   PERFORM pg_notify('new_remote_trip', NEW.id::text);
   RETURN NEW;
 END;
