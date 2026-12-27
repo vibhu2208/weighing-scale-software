@@ -620,13 +620,12 @@ async function listReservations(filters = {}, queryFn = query) {
   clauses.push(...dateRangeClauses(parseDateRange(filters), params));
 
   const order = String(filters.order || '').trim();
-  if (order && order !== 'newest') throw new Error('Invalid order');
+  if (order && order !== 'scheduled_first') throw new Error('Invalid order');
   const orderSql =
-    order === 'newest'
+    order === 'scheduled_first'
       ? `(r.status = 'scheduled') DESC,
-       CASE WHEN r.status = 'scheduled' THEN r.planned_at END ASC,
-       ${RESERVATION_DATE_SQL} DESC,
-       r.created_at DESC`
+       ${RESERVATION_DATE_SQL} ASC,
+       r.created_at ASC`
       : `CASE r.status
          WHEN 'missed' THEN 0
          WHEN 'scheduled' THEN 1
