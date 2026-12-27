@@ -137,7 +137,7 @@ export default function PlanGaps() {
     setLoading(true);
     setListError('');
     try {
-      const params = { limit: String(limit), status: filter, ...rangeParams };
+      const params = { limit: String(limit), status: filter, order: 'newest', ...rangeParams };
       const [listRes, hintRes] = await Promise.all([
         api.getSlipReservations(params),
         api.getSlipReservationHint(),

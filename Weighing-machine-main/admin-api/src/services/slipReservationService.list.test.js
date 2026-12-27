@@ -96,6 +96,25 @@ test('listReservations shows newest first for filled/released rows', async () =>
   assert.match(sql, /CASE WHEN r\.status IN \('used', 'released'\) THEN r\.planned_at END DESC/);
 });
 
+test('order=newest puts scheduled first (soonest), then everything else newest first', async () => {
+  const { calls, queryFn } = fakeQuery();
+  await listReservations({ status: 'active', order: 'newest' }, queryFn);
+  const { sql } = listCall(calls);
+  const orderBy = sql.slice(sql.indexOf('ORDER BY'));
+  assert.match(
+    orderBy,
+    /ORDER BY \(r\.status = 'scheduled'\) DESC,\s+CASE WHEN r\.status = 'scheduled' THEN r\.planned_at END ASC,\s+COALESCE\(r\.blocked_at, r\.planned_at\) DESC/,
+  );
+  assert.doesNotMatch(orderBy, /WHEN 'missed' THEN 0/);
+});
+
+test('default order is unchanged for other callers and bad order is rejected', async () => {
+  const { calls, queryFn } = fakeQuery();
+  await listReservations({ status: 'held', limit: '100' }, queryFn);
+  assert.match(listCall(calls).sql, /WHEN 'missed' THEN 0/);
+  await assert.rejects(() => listReservations({ order: 'oldest' }, queryFn), /Invalid order/);
+});
+
 test('getSummary counts within the date window in one query', async () => {
   const { calls, queryFn } = fakeQuery({
     summary: [

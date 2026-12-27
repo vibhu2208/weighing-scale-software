@@ -619,6 +619,25 @@ async function listReservations(filters = {}, queryFn = query) {
 
   clauses.push(...dateRangeClauses(parseDateRange(filters), params));
 
+  const order = String(filters.order || '').trim();
+  if (order && order !== 'newest') throw new Error('Invalid order');
+  const orderSql =
+    order === 'newest'
+      ? `(r.status = 'scheduled') DESC,
+       CASE WHEN r.status = 'scheduled' THEN r.planned_at END ASC,
+       ${RESERVATION_DATE_SQL} DESC,
+       r.created_at DESC`
+      : `CASE r.status
+         WHEN 'missed' THEN 0
+         WHEN 'scheduled' THEN 1
+         WHEN 'held' THEN 2
+         WHEN 'used' THEN 3
+         ELSE 4
+       END,
+       CASE WHEN r.status IN ('used', 'released') THEN NULL ELSE r.planned_at END ASC,
+       CASE WHEN r.status IN ('used', 'released') THEN r.planned_at END DESC,
+       r.created_at DESC`;
+
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   const limit = Math.max(1, Math.min(Math.trunc(Number(filters.limit)) || 100, 300));
   params.push(limit);
@@ -636,17 +655,7 @@ async function listReservations(filters = {}, queryFn = query) {
        ) AS weighbridge_conflict
      FROM slip_reservations r
      ${where}
-     ORDER BY
-       CASE r.status
-         WHEN 'missed' THEN 0
-         WHEN 'scheduled' THEN 1
-         WHEN 'held' THEN 2
-         WHEN 'used' THEN 3
-         ELSE 4
-       END,
-       CASE WHEN r.status IN ('used', 'released') THEN NULL ELSE r.planned_at END ASC,
-       CASE WHEN r.status IN ('used', 'released') THEN r.planned_at END DESC,
-       r.created_at DESC
+     ORDER BY ${orderSql}
      LIMIT $${params.length}`,
     params,
   );
