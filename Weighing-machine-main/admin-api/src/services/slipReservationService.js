@@ -484,62 +484,146 @@ async function findWeighbridgeConflict(slipNumber, queryFn = query) {
   return res.rows[0] || null;
 }
 
-async function getSummary() {
-  await ensureSchema();
-  const [res, conflicts] = await Promise.all([
-    query(
-      `SELECT status, COUNT(*)::int AS count
-       FROM slip_reservations
-       GROUP BY status`,
-    ),
-    query(
-      `SELECT COUNT(*)::int AS count
-       FROM slip_reservations r
-       WHERE r.status = 'held' AND EXISTS (SELECT 1 ${weighbridgeTicketOnSlipSql('$1')})`,
-      [getSiteId()],
-    ),
-  ]);
+const LIST_STATUS_FILTERS = new Set([
+  'active',
+  'conflict',
+  'all',
+  'scheduled',
+  'held',
+  'used',
+  'released',
+  'missed',
+]);
+
+/** Blocked/filled rows are dated by when the slip was taken; scheduled/missed by plan time. */
+const RESERVATION_DATE_SQL = 'COALESCE(r.blocked_at, r.planned_at)';
+
+function parseOptionalTimestamp(value, fieldName) {
+  if (value == null || value === '') return null;
+  const parsed = new Date(String(value));
+  if (Number.isNaN(parsed.getTime())) throw new Error(`Invalid ${fieldName}`);
+  return parsed.toISOString();
+}
+
+/** Validated `from` / `to` ISO bounds (inclusive) for list and summary queries. */
+function parseDateRange(filters = {}) {
+  const from = parseOptionalTimestamp(filters.from, 'from date');
+  const to = parseOptionalTimestamp(filters.to, 'to date');
+  if (from && to && from > to) throw new Error('Invalid date range: from is after to');
+  return { from, to };
+}
+
+/** Pushes params and returns SQL clauses for the date range on `r`. */
+function dateRangeClauses(range, params) {
+  const clauses = [];
+  if (range.from) {
+    params.push(range.from);
+    clauses.push(`${RESERVATION_DATE_SQL} >= $${params.length}`);
+  }
+  if (range.to) {
+    params.push(range.to);
+    clauses.push(`${RESERVATION_DATE_SQL} <= $${params.length}`);
+  }
+  return clauses;
+}
+
+/** Status clause for `r`; `$1` must be the site id. */
+function statusClause(statusFilter, params) {
+  if (!statusFilter || statusFilter === 'all') return null;
+  if (statusFilter === 'active') return `r.status IN ('scheduled', 'held', 'missed')`;
+  if (statusFilter === 'conflict') {
+    return `r.status = 'held' AND EXISTS (SELECT 1 ${weighbridgeTicketOnSlipSql('$1')})`;
+  }
+  params.push(statusFilter);
+  return `r.status = $${params.length}`;
+}
+
+function parseStatusFilter(value) {
+  const statusFilter = String(value || '').trim();
+  if (statusFilter && !LIST_STATUS_FILTERS.has(statusFilter)) {
+    throw new Error('Invalid status filter');
+  }
+  return statusFilter;
+}
+
+async function getSummary(filters = {}, queryFn = query) {
+  await ensureSchema(queryFn);
+  const range = parseDateRange(filters);
+  const params = [getSiteId()];
+  const dateSql = dateRangeClauses(range, params)
+    .map((c) => ` AND ${c}`)
+    .join('');
+  const res = await queryFn(
+    `SELECT r.status, COUNT(*)::int AS count,
+       COUNT(*) FILTER (
+         WHERE r.status = 'held' AND EXISTS (SELECT 1 ${weighbridgeTicketOnSlipSql('$1')})
+       )::int AS conflict
+     FROM slip_reservations r
+     WHERE true${dateSql}
+     GROUP BY r.status`,
+    params,
+  );
   const summary = {
     scheduled: 0,
     held: 0,
     used: 0,
     released: 0,
     missed: 0,
-    conflict: Number(conflicts.rows[0]?.count) || 0,
+    conflict: 0,
   };
   for (const row of res.rows || []) {
     if (Object.prototype.hasOwnProperty.call(summary, row.status)) {
       summary[row.status] = Number(row.count) || 0;
     }
+    summary.conflict += Number(row.conflict) || 0;
   }
   return summary;
 }
 
-async function listReservations(filters = {}) {
-  await ensureSchema();
+/**
+ * Rows matching the status filter that fall before `from` (hidden by the
+ * date window). Returns 0 when no `from` bound is set.
+ */
+async function countOlderReservations(filters = {}, queryFn = query) {
+  await ensureSchema(queryFn);
+  const range = parseDateRange(filters);
+  if (!range.from) return 0;
+  const statusFilter = parseStatusFilter(filters.status);
+  // Postgres rejects a bound $1 it cannot type, so only bind the site id when used.
+  const params = statusFilter === 'conflict' ? [getSiteId()] : [];
+  const clauses = [];
+  const status = statusClause(statusFilter, params);
+  if (status) clauses.push(status);
+  params.push(range.from);
+  clauses.push(`${RESERVATION_DATE_SQL} < $${params.length}`);
+  const res = await queryFn(
+    `SELECT COUNT(*)::int AS count
+     FROM slip_reservations r
+     WHERE ${clauses.join(' AND ')}`,
+    params,
+  );
+  return Number(res.rows[0]?.count) || 0;
+}
+
+async function listReservations(filters = {}, queryFn = query) {
+  await ensureSchema(queryFn);
   const clauses = [];
   const params = [getSiteId()];
-  let idx = 2;
 
-  const statusFilter = String(filters.status || '').trim();
-  if (statusFilter === 'active') {
-    clauses.push(`status IN ('scheduled', 'held', 'missed')`);
-  } else if (statusFilter === 'conflict') {
-    clauses.push(`status = 'held' AND EXISTS (SELECT 1 ${weighbridgeTicketOnSlipSql('$1')})`);
-  } else if (statusFilter && statusFilter !== 'all') {
-    clauses.push(`status = $${idx}`);
-    params.push(statusFilter);
-    idx += 1;
-  }
+  const status = statusClause(parseStatusFilter(filters.status), params);
+  if (status) clauses.push(status);
 
   if (filters.held_only === 'true' || filters.held_only === true) {
-    clauses.push(`status = 'held'`);
+    clauses.push(`r.status = 'held'`);
   }
 
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  const limit = Math.max(1, Math.min(Number(filters.limit) || 100, 300));
+  clauses.push(...dateRangeClauses(parseDateRange(filters), params));
 
-  const res = await query(
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const limit = Math.max(1, Math.min(Math.trunc(Number(filters.limit)) || 100, 300));
+  params.push(limit);
+
+  const res = await queryFn(
     `SELECT r.*,
        (SELECT json_build_object(
            'truck_number', m.truck_number,
@@ -553,17 +637,18 @@ async function listReservations(filters = {}) {
      FROM slip_reservations r
      ${where}
      ORDER BY
-       CASE status
+       CASE r.status
          WHEN 'missed' THEN 0
          WHEN 'scheduled' THEN 1
          WHEN 'held' THEN 2
          WHEN 'used' THEN 3
          ELSE 4
        END,
-       planned_at ASC,
-       created_at DESC
-     LIMIT $${idx}`,
-    [...params, limit],
+       CASE WHEN r.status IN ('used', 'released') THEN NULL ELSE r.planned_at END ASC,
+       CASE WHEN r.status IN ('used', 'released') THEN r.planned_at END DESC,
+       r.created_at DESC
+     LIMIT $${params.length}`,
+    params,
   );
   return res.rows || [];
 }
@@ -763,6 +848,8 @@ module.exports = {
   getCounterHint,
   planReservations,
   listReservations,
+  countOlderReservations,
+  parseDateRange,
   listHeldWithNeighbors,
   listVehicleTares,
   getSummary,

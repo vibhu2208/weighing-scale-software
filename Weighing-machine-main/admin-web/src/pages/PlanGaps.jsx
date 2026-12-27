@@ -1,8 +1,14 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client.js';
 import Badge from '../components/Badge.jsx';
 import { fmtDate } from '../lib/format.js';
+import {
+  PLAN_GAPS_LIMITS,
+  planGapsRangeLabel,
+  planGapsRangeParams,
+  toDateInputValue,
+} from '../lib/planGapsRange.js';
 
 const FIRE_EARLY_MS = 5 * 60 * 1000;
 
@@ -101,29 +107,53 @@ export default function PlanGaps() {
     conflict: 0,
   });
   const [filter, setFilter] = useState('active');
+  const [rangeMode, setRangeMode] = useState('recent');
+  const [customRange, setCustomRange] = useState(() => {
+    const today = toDateInputValue(new Date());
+    return { from: today, to: today };
+  });
+  const [olderCount, setOlderCount] = useState(0);
+  const [listLimit, setListLimit] = useState(PLAN_GAPS_LIMITS.recent);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [listError, setListError] = useState('');
+  const loadSeq = useRef(0);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError('');
+    const seq = ++loadSeq.current;
+    let rangeParams;
     try {
-      const params = { limit: '150', status: filter };
+      rangeParams = planGapsRangeParams(rangeMode, customRange);
+    } catch (err) {
+      setListError(err.message);
+      setRows([]);
+      setOlderCount(0);
+      setLoading(false);
+      return;
+    }
+    const limit = PLAN_GAPS_LIMITS[rangeMode] || PLAN_GAPS_LIMITS.recent;
+    setLoading(true);
+    setListError('');
+    try {
+      const params = { limit: String(limit), status: filter, ...rangeParams };
       const [listRes, hintRes] = await Promise.all([
         api.getSlipReservations(params),
         api.getSlipReservationHint(),
       ]);
+      if (seq !== loadSeq.current) return;
       setRows(listRes.rows || []);
+      setListLimit(limit);
+      setOlderCount(Number(listRes.older_count) || 0);
       if (listRes.summary) setSummary(listRes.summary);
       setHint(hintRes.hint || null);
     } catch (err) {
-      setError(err.message);
+      if (seq === loadSeq.current) setListError(err.message);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [filter]);
+  }, [filter, rangeMode, customRange]);
 
   useEffect(() => {
     load();
@@ -131,9 +161,16 @@ export default function PlanGaps() {
 
   useEffect(() => {
     const id = setInterval(() => {
-      load();
+      if (!document.hidden) load();
     }, 30_000);
-    return () => clearInterval(id);
+    const onVisible = () => {
+      if (!document.hidden) load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [load]);
 
   useEffect(() => {
@@ -289,7 +326,7 @@ export default function PlanGaps() {
         </p>
       </div>
 
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {[
           { key: 'scheduled', label: 'Scheduled' },
           { key: 'held', label: 'Blocked (unfilled)' },
@@ -308,6 +345,9 @@ export default function PlanGaps() {
             <span className="ml-2 font-mono text-slate-200">{summary[key] ?? 0}</span>
           </button>
         ))}
+        <span className="text-[11px] text-slate-500">
+          Counts for {planGapsRangeLabel(rangeMode, customRange)}
+        </span>
       </div>
 
       <form onSubmit={onPlan} className="card p-5 space-y-4">
@@ -452,10 +492,86 @@ export default function PlanGaps() {
               <option value="all">All</option>
             </select>
             <button type="button" className="btn-ghost text-xs" onClick={load} disabled={loading}>
-              Refresh
+              {loading ? 'Loading…' : 'Refresh'}
             </button>
           </div>
         </div>
+
+        <div className="rounded-lg border border-slate-800 bg-slate-950/40 p-3 flex flex-wrap items-center gap-3">
+          <div className="flex rounded-lg border border-slate-700 overflow-hidden text-xs" role="group" aria-label="Date range">
+            {[
+              { key: 'recent', label: 'Yesterday & today' },
+              { key: 'all', label: 'All dates' },
+              { key: 'custom', label: 'Date range' },
+            ].map(({ key, label }) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={rangeMode === key}
+                className={`px-3 py-1.5 ${
+                  rangeMode === key
+                    ? 'bg-slate-700 text-slate-100'
+                    : 'bg-transparent text-slate-400 hover:text-slate-200'
+                }`}
+                onClick={() => setRangeMode(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {rangeMode === 'custom' && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <label className="text-slate-400" htmlFor="plan-gaps-from">From</label>
+              <input
+                id="plan-gaps-from"
+                type="date"
+                className="field-input text-xs py-1 w-auto"
+                value={customRange.from}
+                max={customRange.to || undefined}
+                onChange={(e) => setCustomRange((prev) => ({ ...prev, from: e.target.value }))}
+              />
+              <label className="text-slate-400" htmlFor="plan-gaps-to">To</label>
+              <input
+                id="plan-gaps-to"
+                type="date"
+                className="field-input text-xs py-1 w-auto"
+                value={customRange.to}
+                min={customRange.from || undefined}
+                onChange={(e) => setCustomRange((prev) => ({ ...prev, to: e.target.value }))}
+              />
+            </div>
+          )}
+          {rangeMode === 'recent' && (
+            <p className="text-xs text-slate-500">
+              Showing yesterday, today and upcoming gaps.
+              {olderCount > 0 && (
+                <>
+                  {' '}
+                  <span className="text-slate-300">{olderCount}</span> older hidden.{' '}
+                  <button
+                    type="button"
+                    className="text-brand-400 hover:text-brand-300 underline underline-offset-2"
+                    onClick={() => setRangeMode('all')}
+                  >
+                    Show previous too
+                  </button>
+                </>
+              )}
+            </p>
+          )}
+          {rangeMode === 'custom' && olderCount > 0 && (
+            <p className="text-xs text-slate-500">
+              <span className="text-slate-300">{olderCount}</span> before this range.
+            </p>
+          )}
+        </div>
+
+        {listError && <p className="text-sm text-red-400">{listError}</p>}
+        {!loading && rows.length >= listLimit && (
+          <p className="text-xs text-amber-300/90">
+            Showing the first {listLimit} rows. Pick a narrower date range to see the rest.
+          </p>
+        )}
 
         <div className="card overflow-x-auto">
           <table className="w-full text-sm">
@@ -529,10 +645,22 @@ export default function PlanGaps() {
                   </td>
                 </tr>
               ))}
-              {!loading && rows.length === 0 && (
+              {!loading && !listError && rows.length === 0 && (
                 <tr>
                   <td colSpan={7} className="p-6 text-center text-slate-500">
-                    No reservations in this filter.
+                    No reservations in this filter for {planGapsRangeLabel(rangeMode, customRange)}.
+                    {rangeMode === 'recent' && olderCount > 0 && (
+                      <>
+                        {' '}
+                        <button
+                          type="button"
+                          className="text-brand-400 hover:text-brand-300 underline underline-offset-2"
+                          onClick={() => setRangeMode('all')}
+                        >
+                          Show {olderCount} older
+                        </button>
+                      </>
+                    )}
                   </td>
                 </tr>
               )}

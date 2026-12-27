@@ -7,6 +7,8 @@ const {
   getCounterHint,
   planReservations,
   listReservations,
+  countOlderReservations,
+  parseDateRange,
   listHeldWithNeighbors,
   listVehicleTares,
   getSummary,
@@ -62,13 +64,17 @@ router.get('/vehicle-tares', async (req, res) => {
 
 router.get('/', async (req, res) => {
   try {
-    const [rows, summary] = await Promise.all([
-      listReservations(req.query || {}),
-      getSummary(),
+    const filters = req.query || {};
+    const range = parseDateRange(filters);
+    const [rows, summary, olderCount] = await Promise.all([
+      listReservations(filters),
+      getSummary(range),
+      countOlderReservations(filters),
     ]);
-    return res.json({ ok: true, rows, summary });
+    return res.json({ ok: true, rows, summary, older_count: olderCount });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
+    const status = /^Invalid /.test(err.message) ? 400 : 500;
+    return res.status(status).json({ ok: false, error: err.message });
   }
 });
 
