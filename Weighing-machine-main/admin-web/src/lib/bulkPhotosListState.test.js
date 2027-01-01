@@ -14,6 +14,8 @@ test('round-trips applied Bulk Photos filters through the URL', () => {
   const applied = {
     day: 'yesterday',
     customDate: '',
+    rangeFrom: '',
+    rangeTo: '',
     vehicle: 'KA01AB8815',
     operator: 'Ravi',
     destination: 'Plant A',
@@ -85,4 +87,27 @@ test('drops unknown, oversized, and impossible custom-date filters', () => {
     bulkPhotosListPath('day=yesterday&destination=GHAZIABAD&next=https://evil.example'),
     '/bulk-photos?day=yesterday&destination=GHAZIABAD',
   );
+});
+
+test('keeps this month and date range filters through Edit and back', () => {
+  assert.equal(parseBulkPhotosSearch('day=this_month').day, 'this_month');
+  const from = bulkPhotosListPath({
+    ...BULK_PHOTOS_FILTER_DEFAULTS,
+    day: 'range',
+    rangeFrom: '2026-12-01',
+    rangeTo: '2026-12-15',
+  });
+  assert.equal(from, '/bulk-photos?day=range&from=2026-12-01&to=2026-12-15');
+  const editPath = reportEditPath('WB1234', { from });
+  assert.equal(reportEditBackPath(editPath.slice(editPath.indexOf('?'))), from);
+});
+
+test('normalizes reversed ranges and drops invalid ones', () => {
+  const reversed = parseBulkPhotosSearch('day=range&from=2026-12-15&to=2026-12-01');
+  assert.equal(reversed.rangeFrom, '2026-12-01');
+  assert.equal(reversed.rangeTo, '2026-12-15');
+  const invalid = parseBulkPhotosSearch('day=range&from=2026-12-01&to=2026-02-31');
+  assert.equal(invalid.day, 'today');
+  assert.equal(invalid.rangeFrom, '');
+  assert.equal(bulkPhotosSearchString({ day: 'today', rangeFrom: '2026-12-01' }), '');
 });

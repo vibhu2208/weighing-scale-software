@@ -9,13 +9,18 @@ import CreateTripImagesButton, {
 } from '../components/CreateTripImagesButton.jsx';
 import RemovePhotoButton from '../components/RemovePhotoButton.jsx';
 import RemoveRemoteTripButton from '../components/RemoveRemoteTripButton.jsx';
+import { fmtDate, fmtKg, ymd } from '../lib/format.js';
 import {
-  fmtDate,
-  fmtKg,
-  periodToRange,
-  rangeForLocalDate,
-  ymd,
-} from '../lib/format.js';
+  BULK_PUSH_BATCH_SIZE,
+  BULK_TRIPS_MAX,
+  BULK_ZIP_BATCH_SIZE,
+  adjustBulkPhotosRange,
+  bulkPhotosRange,
+  bulkPhotosRangeDates,
+  chunk,
+  fetchAllRemoteTrips,
+  mergeReportZips,
+} from '../lib/bulkPhotosRange.js';
 import {
   FILL_VEHICLES,
   fillVehiclePlates,
@@ -39,10 +44,12 @@ import {
 } from '../lib/bulkVehiclePhotos.js';
 import {
   bulkPhotosListPath,
+  isRealYmd,
   parseBulkPhotosSearch,
   serializeBulkPhotosSearch,
 } from '../lib/bulkPhotosListState.js';
 import { reportEditPath } from '../lib/reportsListState.js';
+import { isSafeImageUrl } from '../lib/safeUrl.js';
 
 const IMAGE_RE = /^image\//;
 const DAY_OPTIONS = [
@@ -50,7 +57,14 @@ const DAY_OPTIONS = [
   { v: 'tomorrow', l: 'Tomorrow' },
   { v: 'yesterday', l: 'Yesterday' },
   { v: 'last_7_days', l: 'Last 7 days' },
+  { v: 'this_month', l: 'This month' },
+  { v: 'range', l: 'Date range' },
 ];
+const PHOTO_COLS = ['arrival', 'departure'].flatMap((pass) =>
+  [1, 2, 3].map((n) => `${pass}_photo_${n}`),
+);
+const RECOVER_BATCH_SIZE = 12;
+const TABLE_WINDOW = 80;
 
 function fileId(file) {
   return `${file.name}:${file.size}:${file.lastModified}`;
@@ -96,8 +110,9 @@ function uniqueSorted(values) {
   );
 }
 
-function dayLabel(day, customDate) {
+function dayLabel({ day, customDate, rangeFrom, rangeTo }) {
   if (day === 'custom' && customDate) return customDate;
+  if (day === 'range') return rangeFrom === rangeTo ? rangeFrom : `${rangeFrom} to ${rangeTo}`;
   return DAY_OPTIONS.find((o) => o.v === day)?.l?.toLowerCase() || day;
 }
 
@@ -109,9 +124,16 @@ function dateInputValue(day, customDate) {
   return ymd(d);
 }
 
-function zipName(day, customDate) {
-  const stamp = day === 'custom' && customDate ? customDate : day;
+function zipName({ day, customDate, rangeFrom, rangeTo }) {
+  let stamp = day;
+  if (day === 'custom' && customDate) stamp = customDate;
+  if (day === 'this_month') stamp = ymd().slice(0, 7);
+  if (day === 'range') stamp = rangeFrom === rangeTo ? rangeFrom : `${rangeFrom}_to_${rangeTo}`;
   return `remote-reports-${stamp}`;
+}
+
+function photoSignature(row) {
+  return PHOTO_COLS.map((col) => row?.[col] || '').join('|');
 }
 
 export default function BulkPhotoUpload() {
@@ -120,6 +142,8 @@ export default function BulkPhotoUpload() {
   const {
     day,
     customDate,
+    rangeFrom,
+    rangeTo,
     vehicle,
     operator,
     destination,
@@ -129,6 +153,8 @@ export default function BulkPhotoUpload() {
     search,
   } = filters;
   const [rows, setRows] = useState([]);
+  const [searchInput, setSearchInput] = useState(search);
+  const [visibleCount, setVisibleCount] = useState(TABLE_WINDOW);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -153,19 +179,41 @@ export default function BulkPhotoUpload() {
   const zipAbortRef = useRef(null);
   const zipTimerRef = useRef(null);
   const loadSeq = useRef(0);
+  const loadInFlight = useRef(false);
+  const [loadedKey, setLoadedKey] = useState('');
+  const [truncated, setTruncated] = useState(false);
+  const [lazyRecovery, setLazyRecovery] = useState(false);
+  const [recoveryRound, setRecoveryRound] = useState(0);
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const tbodyRef = useRef(null);
+  const recoveredIds = useRef(new Set());
+  const recoveredPatches = useRef(new Map());
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const rangeKey = [day, customDate, rangeFrom, rangeTo].join('|');
+  const rangeStale = loadedKey !== rangeKey;
 
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
+    loadInFlight.current = true;
     setLoading(true);
     setError('');
     try {
-      const range = day === 'custom' ? rangeForLocalDate(customDate) : periodToRange(day);
+      const range = bulkPhotosRange({ day, customDate, rangeFrom, rangeTo });
+      const listParams = { ...range, recover_photos: 'false' };
       const [data, held, fill] = await Promise.all([
-        api.getRemoteTrips({ ...range, limit: '500' }),
-        api.getRemoteTrips({ hold_for_push: 'true', limit: '500' }),
+        fetchAllRemoteTrips(api.getRemoteTrips, listParams, {
+          isCancelled: () => seq !== loadSeq.current,
+        }),
+        fetchAllRemoteTrips(
+          api.getRemoteTrips,
+          { hold_for_push: 'true', recover_photos: 'false' },
+          { isCancelled: () => seq !== loadSeq.current },
+        ),
         api.getList('fill_vehicles').catch(() => ({ items: [] })),
       ]);
-      if (seq !== loadSeq.current) return;
+      if (seq !== loadSeq.current || data.cancelled || held.cancelled) return;
       const plates = fillVehiclePlates(fill.items || []);
       if (plates.length) setSavedVehiclePlates(plates);
       const fromMs = Date.parse(range.from);
@@ -184,14 +232,30 @@ export default function BulkPhotoUpload() {
         if (row.hold_for_push) return true;
         return inRange(row.timestamp_in || row.created_at);
       });
-      setRows(list);
+      setRows(
+        list.map((row) => {
+          const saved = recoveredPatches.current.get(row.id);
+          return saved && saved.before === photoSignature(row) ? { ...row, ...saved.patch } : row;
+        }),
+      );
+      setTruncated(Boolean(data.truncated || held.truncated));
+      setLazyRecovery(true);
+      setLoadedKey([day, customDate, rangeFrom, rangeTo].join('|'));
     } catch (err) {
       if (seq !== loadSeq.current) return;
       setError(err.message);
     } finally {
-      if (seq === loadSeq.current) setLoading(false);
+      if (seq === loadSeq.current) {
+        loadInFlight.current = false;
+        setLoading(false);
+      }
     }
-  }, [day, customDate]);
+  }, [day, customDate, rangeFrom, rangeTo]);
+
+  useEffect(() => {
+    recoveredIds.current = new Set();
+    recoveredPatches.current = new Map();
+  }, [rangeKey]);
 
   useEffect(() => {
     load();
@@ -200,7 +264,7 @@ export default function BulkPhotoUpload() {
   // Re-fetch when returning from Report Edit so replaced photos show immediately.
   useEffect(() => {
     function onVisible() {
-      if (document.visibilityState === 'visible') load();
+      if (document.visibilityState === 'visible' && !loadInFlight.current) load();
     }
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
@@ -211,8 +275,9 @@ export default function BulkPhotoUpload() {
     const id = setInterval(() => {
       if (document.visibilityState !== 'visible') return;
       if (busy || pushBusy || zipBusy || createAllStatus || imageBusyId) return;
+      if (loadInFlight.current) return;
       load();
-    }, 15_000);
+    }, 30_000);
     return () => clearInterval(id);
   }, [load, busy, pushBusy, zipBusy, createAllStatus, imageBusyId]);
 
@@ -229,7 +294,7 @@ export default function BulkPhotoUpload() {
 
   useEffect(() => {
     return () => {
-      files.forEach((f) => {
+      filesRef.current.forEach((f) => {
         if (f.preview) URL.revokeObjectURL(f.preview);
       });
     };
@@ -285,6 +350,99 @@ export default function BulkPhotoUpload() {
     });
   }, [rows, vehicle, operator, destination, ticketStatus, syncFilter, photoFilter, search]);
 
+  const tableRows = useMemo(
+    () => filteredRows.slice(0, visibleCount),
+    [filteredRows, visibleCount],
+  );
+  const visibleIdsKey = useMemo(() => tableRows.map((row) => row.id).join(','), [tableRows]);
+
+  // Long ranges load without the per-trip S3 scan; run it for rows on screen.
+  useEffect(() => {
+    const tbody = tbodyRef.current;
+    if (!lazyRecovery || !tbody || typeof IntersectionObserver === 'undefined') return undefined;
+    const seen = recoveredIds.current;
+    const patches = recoveredPatches.current;
+    const queue = new Set();
+    let running = false;
+    let stopped = false;
+    let timer = null;
+
+    async function drain() {
+      if (running) return;
+      running = true;
+      try {
+        while (!stopped && queue.size) {
+          const ids = [...queue].slice(0, RECOVER_BATCH_SIZE);
+          const byId = new Map(rowsRef.current.map((row) => [String(row.id), row]));
+          const before = new Map();
+          for (const id of ids) {
+            queue.delete(id);
+            before.set(id, photoSignature(byId.get(id)));
+          }
+          let data;
+          try {
+            data = await api.recoverRemoteTripPhotos(ids);
+            for (const id of ids) seen.add(id);
+          } catch {
+            return;
+          }
+          if (seen !== recoveredIds.current) return;
+          const updates = new Map();
+          for (const fresh of data?.rows || []) {
+            const prev = before.get(String(fresh.id));
+            if (prev == null || photoSignature(fresh) === prev) continue;
+            const patch = { has_photos: fresh.has_photos };
+            for (const col of PHOTO_COLS) {
+              patch[col] = fresh[col] ?? null;
+              patch[`${col}_url`] = fresh[`${col}_url`] ?? null;
+              patch[`${col}_thumb_url`] = fresh[`${col}_thumb_url`] ?? null;
+            }
+            patches.set(fresh.id, { before: prev, patch });
+            updates.set(fresh.id, { prev, patch });
+          }
+          if (updates.size) {
+            setRows((current) =>
+              current.map((row) => {
+                const update = updates.get(row.id);
+                return update && update.prev === photoSignature(row)
+                  ? { ...row, ...update.patch }
+                  : row;
+              }),
+            );
+          }
+        }
+      } finally {
+        running = false;
+      }
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const id = entry.target.dataset.tripId;
+          observer.unobserve(entry.target);
+          if (id && !seen.has(id)) queue.add(id);
+        }
+        if (queue.size && !timer) {
+          timer = setTimeout(() => {
+            timer = null;
+            drain();
+          }, 150);
+        }
+      },
+      { rootMargin: '300px' },
+    );
+    for (const tr of tbody.querySelectorAll('tr[data-trip-id]')) {
+      if (!seen.has(tr.dataset.tripId)) observer.observe(tr);
+    }
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [lazyRecovery, visibleIdsKey, loadedKey, recoveryRound, visibleCount]);
+
   const createAllTrips = useMemo(
     () => filteredRows.filter((row) => row?.id),
     [filteredRows],
@@ -322,6 +480,23 @@ export default function BulkPhotoUpload() {
     });
   }, [holdTrips]);
 
+  useEffect(() => {
+    setSearchInput(search);
+  }, [search]);
+
+  useEffect(() => {
+    const next = searchInput.trim();
+    const timer = setTimeout(() => {
+      if (next === search) return;
+      updateFilters({ search: next });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput, search]);
+
+  useEffect(() => {
+    setVisibleCount(TABLE_WINDOW);
+  }, [rangeKey, vehicle, operator, destination, ticketStatus, syncFilter, photoFilter, search]);
+
   const assignments = useMemo(
     () => buildPhotoAssignments(files, rows, overrides),
     [files, rows, overrides],
@@ -348,9 +523,22 @@ export default function BulkPhotoUpload() {
   }
 
   function pickDay(value) {
+    if (value === 'range' && day === 'range') return;
     updateFilters({
       day: value,
       customDate: '',
+      ...(value === 'range' ? bulkPhotosRangeDates(filters) : { rangeFrom: '', rangeTo: '' }),
+      vehicle: 'all',
+      operator: 'all',
+      destination: 'all',
+    });
+  }
+
+  function pickRangeEdge(edge, value) {
+    if (!isRealYmd(value)) return;
+    updateFilters({
+      day: 'range',
+      ...adjustBulkPhotosRange(filters, edge, value),
       vehicle: 'all',
       operator: 'all',
       destination: 'all',
@@ -361,6 +549,8 @@ export default function BulkPhotoUpload() {
     updateFilters({
       day: 'custom',
       customDate: value,
+      rangeFrom: '',
+      rangeTo: '',
       vehicle: 'all',
       operator: 'all',
       destination: 'all',
@@ -897,7 +1087,14 @@ export default function BulkPhotoUpload() {
     setError('');
     setMessage('');
     try {
-      const result = await api.pushRemoteTrips(list);
+      const result = { results: [] };
+      for (const batch of chunk(list, BULK_PUSH_BATCH_SIZE)) {
+        const part = await api.pushRemoteTrips(batch);
+        for (const key of ['queued', 'waiting', 'skipped', 'already_synced', 'already_pending', 'failed']) {
+          result[key] = (result[key] || 0) + (part[key] || 0);
+        }
+        result.results.push(...(part.results || []));
+      }
       const queued = result.queued || 0;
       const waiting = result.waiting || 0;
       const skipped =
@@ -933,29 +1130,38 @@ export default function BulkPhotoUpload() {
     setMessage('');
     const total = zipTrips.length;
     const started = Date.now();
+    let done = 0;
     setProgress({ done: 0, total, name: 'server zip · 0s' });
     if (zipTimerRef.current) clearInterval(zipTimerRef.current);
     zipTimerRef.current = setInterval(() => {
       const sec = Math.round((Date.now() - started) / 1000);
-      setProgress({ done: 0, total, name: `server zip · ${sec}s` });
+      setProgress({ done, total, name: `server zip · ${sec}s` });
     }, 1000);
 
     const ac = new AbortController();
     zipAbortRef.current = ac;
     try {
-      const folderName = zipName(day, customDate);
+      const folderName = zipName(filters);
       const ids = zipTrips.map((row) => row.id).filter(Boolean);
-      const packed = await api.downloadRemoteTripsZip(ids, {
-        print: 'gross',
-        signal: ac.signal,
-      });
+      const parts = [];
+      for (const batch of chunk(ids, BULK_ZIP_BATCH_SIZE)) {
+        parts.push(
+          await api.downloadRemoteTripsZip(batch, {
+            print: 'gross',
+            signal: ac.signal,
+          }),
+        );
+        done += batch.length;
+      }
+      const packed = await mergeReportZips(parts);
+      if (ac.signal.aborted) throw new Error('Zip cancelled');
       api.saveBlob(packed, `${folderName}.zip`);
       setZipOpen(false);
       setMessage(
         `Downloaded ${ids.length} report(s) in ${folderName}.zip. Print date on each slip is the gross weigh time.`,
       );
     } catch (err) {
-      if (err.message !== 'Zip cancelled') setError(err.message);
+      if (err.message !== 'Zip cancelled' && err.name !== 'AbortError') setError(err.message);
     } finally {
       if (zipTimerRef.current) {
         clearInterval(zipTimerRef.current);
@@ -1000,17 +1206,46 @@ export default function BulkPhotoUpload() {
             {opt.l}
           </button>
         ))}
-        <input
-          type="date"
-          className="field-input w-auto text-xs py-1"
-          value={dateInputValue(day, customDate)}
-          disabled={imagesLocked}
-          onChange={(e) => pickCustomDate(e.target.value)}
-        />
+        {day === 'range' ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs" role="group" aria-label="Date range">
+            <label className="text-slate-400" htmlFor="bulk-photos-from">From</label>
+            <input
+              id="bulk-photos-from"
+              type="date"
+              className="field-input w-auto text-xs py-1"
+              value={rangeFrom}
+              disabled={imagesLocked}
+              onChange={(e) => pickRangeEdge('from', e.target.value)}
+            />
+            <label className="text-slate-400" htmlFor="bulk-photos-to">To</label>
+            <input
+              id="bulk-photos-to"
+              type="date"
+              className="field-input w-auto text-xs py-1"
+              value={rangeTo}
+              disabled={imagesLocked}
+              onChange={(e) => pickRangeEdge('to', e.target.value)}
+            />
+          </div>
+        ) : (
+          <input
+            type="date"
+            aria-label="Pick a date"
+            className="field-input w-auto text-xs py-1"
+            value={dateInputValue(day, customDate)}
+            disabled={imagesLocked}
+            onChange={(e) => pickCustomDate(e.target.value)}
+          />
+        )}
         <button
           type="button"
           className="btn-ghost text-xs"
-          onClick={load}
+          onClick={() => {
+            recoveredIds.current = new Set();
+            recoveredPatches.current = new Map();
+            setRecoveryRound((n) => n + 1);
+            load();
+          }}
           disabled={loading || imagesLocked}
         >
           {loading ? 'Loading…' : 'Refresh'}
@@ -1018,7 +1253,7 @@ export default function BulkPhotoUpload() {
         <button
           type="button"
           className="btn-ghost text-xs"
-          disabled={!filteredRows.length || zipBusy || busy || imagesLocked}
+          disabled={!filteredRows.length || rangeStale || zipBusy || busy || imagesLocked}
           onClick={openZipModal}
         >
           {zipBusy
@@ -1028,7 +1263,7 @@ export default function BulkPhotoUpload() {
         <button
           type="button"
           className="btn-primary text-xs"
-          disabled={!createAllTrips.length || busy || zipBusy || imagesLocked}
+          disabled={!createAllTrips.length || rangeStale || busy || zipBusy || imagesLocked}
           onClick={createImagesForAll}
         >
           {createAllStatus
@@ -1038,7 +1273,7 @@ export default function BulkPhotoUpload() {
         <button
           type="button"
           className="btn-ghost text-xs"
-          disabled={!remainingTripsWithoutImages.length || busy || zipBusy || imagesLocked}
+          disabled={!remainingTripsWithoutImages.length || rangeStale || busy || zipBusy || imagesLocked}
           onClick={createImagesForRemaining}
           title="Only trips that still have empty camera slots"
         >
@@ -1047,7 +1282,7 @@ export default function BulkPhotoUpload() {
         <button
           type="button"
           className="btn-primary text-xs"
-          disabled={!selectedHoldIds.length || busy || zipBusy || imagesLocked}
+          disabled={!selectedHoldIds.length || rangeStale || busy || zipBusy || imagesLocked}
           onClick={() => pushVehicles(selectedHoldIds)}
           title="Sync selected on-hold slips to the on-prem PC"
         >
@@ -1058,7 +1293,7 @@ export default function BulkPhotoUpload() {
         <button
           type="button"
           className="btn-ghost text-xs"
-          disabled={!holdTrips.length || busy || zipBusy || imagesLocked}
+          disabled={!holdTrips.length || rangeStale || busy || zipBusy || imagesLocked}
           onClick={() => {
             const ids = holdTrips.map((row) => row.id);
             const ok = window.confirm(
@@ -1074,9 +1309,14 @@ export default function BulkPhotoUpload() {
         <span className="text-xs text-slate-500">
           {filteredRows.length} of {rows.length} trip{rows.length === 1 ? '' : 's'} ·{' '}
           {holdTrips.length} on hold · {remainingTripsWithoutImages.length} missing photos ·{' '}
-          {dayLabel(day, customDate)}
+          {dayLabel(filters)}
         </span>
       </div>
+      {truncated && (
+        <p className="text-sm text-amber-300">
+          Showing the first {BULK_TRIPS_MAX} trips. Pick a shorter date range to see the rest.
+        </p>
+      )}
 
       <div className="card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
         <select
@@ -1153,9 +1393,9 @@ export default function BulkPhotoUpload() {
         <input
           className="field-input text-sm"
           placeholder="Search slip, vehicle, destination…"
-          value={search}
+          value={searchInput}
           disabled={imagesLocked}
-          onChange={(e) => updateFilters({ search: e.target.value })}
+          onChange={(e) => setSearchInput(e.target.value)}
         />
       </div>
 
@@ -1184,15 +1424,19 @@ export default function BulkPhotoUpload() {
               <th className="p-3">Actions</th>
             </tr>
           </thead>
-          <tbody>
-            {filteredRows.map((row) => {
+          <tbody ref={tbodyRef}>
+            {tableRows.map((row) => {
               const slots = expectedPhotoSlots(row);
               const filled = filledPhotoCount(row);
               const sync = syncState(row);
               const slip = String(row.slip_number || '').trim();
               const onHold = isOnHold(row);
               return (
-                <tr key={row.id} className="border-b border-slate-800/60 align-top">
+                <tr
+                  key={row.id}
+                  data-trip-id={row.id}
+                  className="bulk-trip-row border-b border-slate-800/60 align-top"
+                >
                   <td className="p-3">
                     {onHold ? (
                       <input
@@ -1348,10 +1592,23 @@ export default function BulkPhotoUpload() {
                 </tr>
               );
             })}
+            {!loading && filteredRows.length > tableRows.length && (
+              <tr>
+                <td colSpan={10} className="p-4 text-center">
+                  <button
+                    type="button"
+                    className="btn-ghost text-xs"
+                    onClick={() => setVisibleCount((n) => n + TABLE_WINDOW)}
+                  >
+                    Show more trips ({tableRows.length} of {filteredRows.length})
+                  </button>
+                </td>
+              </tr>
+            )}
             {!loading && filteredRows.length === 0 && (
               <tr>
                 <td colSpan={10} className="p-6 text-center text-slate-500">
-                  No remote trips for {dayLabel(day, customDate)}
+                  No remote trips for {dayLabel(filters)}
                   {rows.length ? ' with these filters' : ''}.{' '}
                   <Link to="/plan-gaps/fill" className="text-brand-300 hover:underline">
                     Fill blocked slips
@@ -1778,11 +2035,15 @@ export default function BulkPhotoUpload() {
           className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6"
           onClick={() => setLightbox(null)}
         >
-          <img
-            src={lightbox.url}
-            alt={lightbox.label}
-            className="max-h-[90vh] max-w-[90vw] rounded object-contain"
-          />
+          {isSafeImageUrl(lightbox.url) ? (
+            <img
+              src={lightbox.url}
+              alt={lightbox.label}
+              referrerPolicy="no-referrer"
+              decoding="async"
+              className="max-h-[90vh] max-w-[90vw] rounded object-contain"
+            />
+          ) : null}
         </button>
       )}
     </div>

@@ -278,7 +278,12 @@ export default function AdminBuilder() {
           previews[image.id] = rememberUrl(URL.createObjectURL(blob));
         }),
       );
-      setSavedPreviews(previews);
+      setSavedPreviews((prev) => {
+        Object.values(prev || {}).forEach((url) => {
+          if (url) URL.revokeObjectURL(url);
+        });
+        return previews;
+      });
       setSavedStatus(
         images.length
           ? `${images.length} saved edited image${images.length === 1 ? '' : 's'}.`

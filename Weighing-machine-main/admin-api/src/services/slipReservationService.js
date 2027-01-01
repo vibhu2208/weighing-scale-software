@@ -786,7 +786,8 @@ async function listVehicleTares(trucks = [], since = null) {
        AND UPPER(REPLACE(REPLACE(truck_number, ' ', ''), '-', '')) = ANY($2)
        AND tare_weight > 0
        AND timestamp_in >= $3
-     ORDER BY timestamp_in DESC`,
+     ORDER BY timestamp_in DESC
+     LIMIT 500`,
     [getSiteId(), plates, sinceIso],
   );
   return (res.rows || []).map((r) => ({

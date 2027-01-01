@@ -22,6 +22,7 @@ const {
   isConfigured,
 } = require('../services/s3Presign');
 const { clearPdfFingerprints } = require('../services/pdfContentCache');
+const { isAllowedMediaKey } = require('../httpUtil');
 const {
   ABSOLUTE_MAX_BYTES,
   normalizeReportPhoto,
@@ -84,6 +85,9 @@ router.get('/presign', async (req, res) => {
   try {
     const key = String(req.query.key || '').trim();
     if (!key) return res.status(400).json({ ok: false, error: 'key required' });
+    if (!isAllowedMediaKey(key)) {
+      return res.status(400).json({ ok: false, error: 'key is not allowed' });
+    }
     const url = await presignGet(key);
     return res.json({ ok: true, url, key });
   } catch (err) {

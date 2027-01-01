@@ -316,8 +316,14 @@ async function recoverPhotoKeysFromS3(row, options = {}) {
   return out;
 }
 
+function thumbKeyFromPhotoKey(key) {
+  if (!key || /\.thumb\.jpe?g$/i.test(key)) return key;
+  return String(key).replace(/\.jpe?g$/i, '.thumb.jpg');
+}
+
 async function attachMediaUrls(row) {
-  const hydrated = await hydratePhotoKeys(row);
+  // Skip HEAD verifies — GetObject/presign 404 is enough and HEADs stall Report Edit.
+  const hydrated = await hydratePhotoKeys(row, { verifyExists: false });
   if (!hydrated || !isConfigured()) return hydrated;
   const out = { ...hydrated };
   await Promise.all(
@@ -325,12 +331,19 @@ async function attachMediaUrls(row) {
       const key = effectivePhotoKey(out[field]);
       if (!key) {
         out[field] = null;
+        out[`${field}_url`] = null;
+        out[`${field}_thumb_url`] = null;
         return;
       }
       try {
         out[`${field}_url`] = await presignGet(key);
       } catch {
         out[`${field}_url`] = null;
+      }
+      try {
+        out[`${field}_thumb_url`] = await presignGet(thumbKeyFromPhotoKey(key));
+      } catch {
+        out[`${field}_thumb_url`] = null;
       }
     }),
   );

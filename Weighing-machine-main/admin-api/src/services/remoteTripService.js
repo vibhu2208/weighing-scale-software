@@ -716,12 +716,19 @@ async function runOutTimeRelease(queryFn) {
 }
 
 let outTimeTimer = null;
+let outTimeRunning = false;
 function startOutTimeReleaseWorker(queryFn, intervalMs = 15000) {
   if (outTimeTimer) return;
   const tick = () => {
-    runOutTimeRelease(queryFn).catch((err) => {
-      console.warn('[remoteTrip] out-time release failed', err.message);
-    });
+    if (outTimeRunning) return;
+    outTimeRunning = true;
+    runOutTimeRelease(queryFn)
+      .catch((err) => {
+        console.warn('[remoteTrip] out-time release failed', err.message);
+      })
+      .finally(() => {
+        outTimeRunning = false;
+      });
   };
   tick();
   outTimeTimer = setInterval(tick, Math.max(5000, intervalMs));
@@ -1522,10 +1529,12 @@ function startMirrorReconcileWorker(queryFn, everySec = 60) {
   let failStreak = 0;
   let nextAllowedAt = 0;
   let lastWarnAt = 0;
+  let running = false;
 
   const tick = async () => {
     const now = Date.now();
-    if (now < nextAllowedAt) return;
+    if (now < nextAllowedAt || running) return;
+    running = true;
     try {
       const fromLocal = await reconcileRemoteTripsFromMirror(queryFn);
       if (fromLocal.updated || fromLocal.deleted) {
@@ -1552,6 +1561,8 @@ function startMirrorReconcileWorker(queryFn, everySec = 60) {
         return;
       }
       console.warn('[remoteTrip] reconcile worker error', err.message);
+    } finally {
+      running = false;
     }
   };
   tick().catch(() => {});
@@ -1584,7 +1595,7 @@ async function listRemoteTrips(queryFn, filters = {}) {
     clauses.push(`hold_for_push = true`);
   }
   if (filters.search && String(filters.search).trim()) {
-    const term = `%${String(filters.search).trim()}%`;
+    const term = `%${String(filters.search).trim().slice(0, 80)}%`;
     clauses.push(
       `(slip_number ILIKE $${idx} OR truck_number ILIKE $${idx} OR customer_name ILIKE $${idx})`,
     );
@@ -1610,7 +1621,9 @@ async function listRemoteTrips(queryFn, filters = {}) {
 
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   const limit = Math.max(1, Math.min(Number(filters.limit) || 50, 500));
-  const orderBy = from || to ? 'timestamp_in ASC NULLS LAST, created_at ASC' : 'created_at DESC';
+  const offset = Math.max(0, Math.min(Math.floor(Number(filters.offset) || 0), 10000));
+  const orderBy =
+    from || to ? 'timestamp_in ASC NULLS LAST, created_at ASC, id ASC' : 'created_at DESC, id ASC';
 
   const res = await queryFn(
     `SELECT id, slip_number, truck_number, customer_name, destination, material,
@@ -1622,8 +1635,8 @@ async function listRemoteTrips(queryFn, filters = {}) {
             departure_photo_1, departure_photo_2, departure_photo_3
      FROM remote_trips ${where}
      ORDER BY ${orderBy}
-     LIMIT $${idx}`,
-    [...params, limit],
+     LIMIT $${idx} OFFSET $${idx + 1}`,
+    [...params, limit, offset],
   );
   return res.rows || [];
 }

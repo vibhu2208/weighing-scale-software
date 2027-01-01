@@ -23,6 +23,7 @@ const { generateTripPdf } = require('../services/reportPdfService');
 const { generateRemoteTripPhoto } = require('../services/tripImageService');
 const { grossWeightTimestamp } = require('../services/vehicleReportHtml');
 const { isConfigured, presignGet } = require('../services/s3Presign');
+const { safeDownloadName } = require('../httpUtil');
 const { maxConcurrency } = require('../services/browserPool');
 const {
   reportZipFilename,
@@ -33,10 +34,13 @@ const {
   loadBestMirrorBySlips,
   mergeRemoteWithMirror,
   recoverPhotoKeysFromS3,
+  MAX_MIRROR_SLIP_BATCH,
 } = require('../services/reportMedia');
 
 const router = express.Router();
 router.use(authMiddleware);
+
+let zipInFlight = false;
 
 const PHOTO_COLS = [
   'arrival_photo_1',
@@ -67,7 +71,7 @@ async function mapPool(items, limit, fn) {
   return out;
 }
 
-async function attachTripMedia(row) {
+async function attachTripMedia(row, { includeReportUrl = true } = {}) {
   if (!row) return row;
   const { effectivePhotoKey } = require('../services/adminPhotoKeys');
   const out = { ...row };
@@ -80,7 +84,7 @@ async function attachTripMedia(row) {
   }
 
   const tasks = [];
-  if (out.report_s3_key) {
+  if (includeReportUrl && out.report_s3_key) {
     tasks.push(
       presignGet(out.report_s3_key)
         .then((url) => {
@@ -123,27 +127,67 @@ async function attachTripMedia(row) {
   return out;
 }
 
+async function listRowsWithMedia(rows, { recover = false } = {}) {
+  // Overlay Report Edit / mirror photo keys so Bulk Photos matches Reports.
+  const mirrors = new Map();
+  const slips = rows.map((r) => r.slip_number);
+  try {
+    for (let i = 0; i < slips.length; i += MAX_MIRROR_SLIP_BATCH) {
+      const batch = await loadBestMirrorBySlips(slips.slice(i, i + MAX_MIRROR_SLIP_BATCH));
+      for (const [slip, mirror] of batch) mirrors.set(slip, mirror);
+    }
+  } catch (err) {
+    console.warn('[remoteTrips] mirror overlay failed', err.message);
+  }
+  const merged = rows.map(
+    (row) =>
+      mergeRemoteWithMirror(
+        row,
+        mirrors.get(String(row.slip_number || '').trim().toUpperCase()) || null,
+      ) || row,
+  );
+  // Restore newer Report Edit objects from S3 when DB still points at older
+  // Create-images keys (common after reconcile / forceCreateImages races).
+  const recovered = recover
+    ? await mapPool(merged, 6, async (row) => recoverPhotoKeysFromS3(row))
+    : merged;
+  return Promise.all(recovered.map((row) => attachTripMedia(row, { includeReportUrl: false })));
+}
+
+function invalidBound(value) {
+  if (value == null || value === '') return false;
+  return Number.isNaN(new Date(String(value)).getTime());
+}
+
 router.get('/', async (req, res) => {
   try {
-    const rows = await listRemoteTrips(query, req.query || {});
-    // Overlay Report Edit / mirror photo keys so Bulk Photos matches Reports.
-    let mirrors = new Map();
-    try {
-      mirrors = await loadBestMirrorBySlips(rows.map((r) => r.slip_number));
-    } catch (err) {
-      console.warn('[remoteTrips] mirror overlay failed', err.message);
+    const filters = req.query || {};
+    if (invalidBound(filters.from) || invalidBound(filters.to)) {
+      return res.status(400).json({ ok: false, error: 'Invalid from/to date' });
     }
-    const merged = rows.map(
-      (row) =>
-        mergeRemoteWithMirror(
-          row,
-          mirrors.get(String(row.slip_number || '').trim().toUpperCase()) || null,
-        ) || row,
-    );
-    // Restore newer Report Edit objects from S3 when DB still points at older
-    // Create-images keys (common after reconcile / forceCreateImages races).
-    const recovered = await mapPool(merged, 6, async (row) => recoverPhotoKeysFromS3(row));
-    const withMedia = await Promise.all(recovered.map(attachTripMedia));
+    const rows = await listRemoteTrips(query, filters);
+    // List skips the per-trip S3 scan. Callers recover visible rows via POST /recover-photos.
+    const withMedia = await listRowsWithMedia(rows, {
+      recover: String(filters.recover_photos ?? '') === 'true',
+    });
+    return res.json({ ok: true, rows: withMedia });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+/** Body: { ids: string[] } — S3 photo recovery for a small batch of trips. */
+router.post('/recover-photos', async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids)
+      ? [...new Set(req.body.ids.map((id) => String(id || '').trim()).filter((id) => id && id.length <= 80))]
+      : [];
+    if (!ids.length) return res.status(400).json({ ok: false, error: 'ids required' });
+    if (ids.length > 50) {
+      return res.status(400).json({ ok: false, error: 'At most 50 trips per request' });
+    }
+    const rows = (await getRemoteTripsByIds(query, ids)).filter(Boolean);
+    const withMedia = await listRowsWithMedia(rows, { recover: true });
     return res.json({ ok: true, rows: withMedia });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
@@ -157,6 +201,10 @@ router.get('/', async (req, res) => {
 router.post('/zip', async (req, res) => {
   let archive = null;
   const startedAt = Date.now();
+  if (zipInFlight) {
+    return res.status(429).json({ ok: false, error: 'A report zip is already running. Try again shortly.' });
+  }
+  zipInFlight = true;
   try {
     const ids = Array.isArray(req.body?.ids)
       ? [
@@ -277,6 +325,7 @@ router.post('/zip', async (req, res) => {
           siteId,
           // Keep S3 cache warm, but don't block the zip forever on upload failures.
           upload: true,
+          photosHydrated: true,
           grossPrint: printGross,
           printAt: printGross ? grossWeightTimestamp(job.trip) : undefined,
         });
@@ -342,6 +391,8 @@ router.post('/zip', async (req, res) => {
     } catch {
       /* ignore */
     }
+  } finally {
+    zipInFlight = false;
   }
 });
 
@@ -368,7 +419,7 @@ router.get('/:id/pdf', async (req, res) => {
 
     const siteId = getSiteId();
     const merged = await tripWithMirrorPhotos(trip, siteId);
-    const filename = `${merged.slip_number}_report.pdf`;
+    const filename = safeDownloadName(`${merged.slip_number}_report.pdf`, 'report.pdf');
     const printGross = String(req.query.print || '') === 'gross';
 
     const built = await generateTripPdf(merged, {

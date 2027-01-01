@@ -171,6 +171,11 @@ export const api = {
     const res = await fetch(`${API_URL}${path}?${qs}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
+    if (res.status === 401) {
+      setToken(null);
+      window.location.href = '/login';
+      throw new Error('Session expired');
+    }
     if (!res.ok) throw new Error('Export failed');
     return res.blob();
   },
@@ -325,6 +330,13 @@ export const api = {
   getRemoteTrips(params = {}) {
     const qs = new URLSearchParams(params).toString();
     return request(`/remote-trips?${qs}`);
+  },
+
+  recoverRemoteTripPhotos(ids) {
+    return request('/remote-trips/recover-photos', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
   },
 
   createRemoteTrip(body) {

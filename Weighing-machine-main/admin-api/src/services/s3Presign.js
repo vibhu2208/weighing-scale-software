@@ -10,6 +10,9 @@ const {
   ListObjectsV2Command,
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const { NodeHttpHandler } = require('@smithy/node-http-handler');
+
+const MAX_OBJECT_BYTES = 40 * 1024 * 1024;
 
 function getConfig() {
   return {
@@ -35,6 +38,10 @@ function getClient() {
     cachedClient = new S3Client({
       region,
       credentials: { accessKeyId, secretAccessKey },
+      requestHandler: new NodeHttpHandler({
+        connectionTimeout: 3000,
+        requestTimeout: 30000,
+      }),
     });
     cachedClientKey = key;
   }
@@ -92,8 +99,17 @@ async function getObjectBuffer(key) {
     const res = await getClient().send(
       new GetObjectCommand({ Bucket: getBucket(), Key: key }),
     );
+    const declared = Number(res.ContentLength);
+    if (Number.isFinite(declared) && declared > MAX_OBJECT_BYTES) {
+      throw new Error(`S3 object too large (${declared} bytes)`);
+    }
     const chunks = [];
+    let total = 0;
     for await (const chunk of res.Body) {
+      total += chunk.length;
+      if (total > MAX_OBJECT_BYTES) {
+        throw new Error(`S3 object exceeded ${MAX_OBJECT_BYTES} bytes`);
+      }
       chunks.push(chunk);
     }
     return Buffer.concat(chunks);

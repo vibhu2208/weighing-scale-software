@@ -12,6 +12,7 @@ import {
   ymd,
 } from '../lib/format.js';
 import { reportEditPath } from '../lib/reportsListState.js';
+import { isSafeImageUrl } from '../lib/safeUrl.js';
 import { generateFillTimes, timesCollide } from '../lib/slipFillTimes.js';
 import { generateFillWeights } from '../lib/slipFillWeights.js';
 import {
@@ -738,12 +739,15 @@ function FillListsConfigModal({ open, vehicles, destinations, onClose, onSaved }
           onClick={() => setStillLightbox(null)}
           aria-label="Close image preview"
         >
-          <img
-            src={stillLightbox.url}
-            alt={stillLightbox.label}
-            className="max-h-[90vh] max-w-[90vw] rounded object-contain"
-            onClick={(e) => e.stopPropagation()}
-          />
+          {isSafeImageUrl(stillLightbox.url) ? (
+            <img
+              src={stillLightbox.url}
+              alt={stillLightbox.label}
+              referrerPolicy="no-referrer"
+              className="max-h-[90vh] max-w-[90vw] rounded object-contain"
+              onClick={(e) => e.stopPropagation()}
+            />
+          ) : null}
         </button>
       )}
     </div>
@@ -1006,7 +1010,10 @@ export default function FillBlockedSlips() {
     }
   }, []);
 
+  const loadSeq = useRef(0);
+
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError('');
     try {
@@ -1018,6 +1025,7 @@ export default function FillBlockedSlips() {
         throw new Error('Choose a valid custom date');
       }
       const data = await api.getHeldSlipWindows(range || {});
+      if (seq !== loadSeq.current) return;
       const fresh = data.rows || [];
       setRows(fresh);
       setEntries((prev) => {
@@ -1038,9 +1046,9 @@ export default function FillBlockedSlips() {
         );
       });
     } catch (err) {
-      setError(err.message);
+      if (seq === loadSeq.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [exportPeriod, exportCustomDate]);
 

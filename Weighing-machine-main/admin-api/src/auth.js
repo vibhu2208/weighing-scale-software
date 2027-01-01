@@ -6,6 +6,9 @@ const { query } = require('./db');
 
 const JWT_SECRET = () => process.env.JWT_SECRET || 'change-me-in-production';
 const JWT_EXPIRY = '24h';
+const JWT_ALG = 'HS256';
+// Used so unknown emails still pay a bcrypt compare (timing-safe-ish).
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('invalid-login-placeholder', 10);
 
 async function findUserByEmail(email) {
   const res = await query(
@@ -17,13 +20,13 @@ async function findUserByEmail(email) {
 
 async function verifyLogin(email, password) {
   const user = await findUserByEmail(email);
-  if (!user) return { ok: false, error: 'Invalid email or password' };
-  const match = await bcrypt.compare(String(password), user.password_hash);
-  if (!match) return { ok: false, error: 'Invalid email or password' };
+  const hash = user?.password_hash || DUMMY_PASSWORD_HASH;
+  const match = await bcrypt.compare(String(password || ''), hash);
+  if (!user || !match) return { ok: false, error: 'Invalid email or password' };
   const token = jwt.sign(
     { sub: user.id, email: user.email, role: user.role },
     JWT_SECRET(),
-    { expiresIn: JWT_EXPIRY },
+    { expiresIn: JWT_EXPIRY, algorithm: JWT_ALG },
   );
   return {
     ok: true,
@@ -51,7 +54,7 @@ function authMiddleware(req, res, next) {
     return res.status(401).json({ ok: false, error: 'Authentication required' });
   }
   try {
-    req.user = jwt.verify(token, JWT_SECRET());
+    req.user = jwt.verify(token, JWT_SECRET(), { algorithms: [JWT_ALG] });
     return next();
   } catch {
     return res.status(401).json({ ok: false, error: 'Invalid or expired token' });
@@ -71,7 +74,7 @@ async function bootstrapAdminUser() {
     'INSERT INTO admin_users (email, password_hash, role) VALUES ($1, $2, $3)',
     [email, hash, 'admin'],
   );
-  console.log('[auth] Bootstrap admin user created:', email);
+  console.log('[auth] Bootstrap admin user created');
 }
 
 module.exports = {

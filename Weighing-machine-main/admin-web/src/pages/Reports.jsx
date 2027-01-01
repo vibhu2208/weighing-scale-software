@@ -34,6 +34,7 @@ export default function Reports() {
   const [message, setMessage] = useState('');
   const [pdfBusy, setPdfBusy] = useState('');
   const [cancelBusy, setCancelBusy] = useState('');
+  const [exportBusy, setExportBusy] = useState('');
   const recentMonths = listRecentMonths(4);
   const listQuery = searchParams.toString();
   const editSuffix = listQuery ? `?${listQuery}` : '';
@@ -119,6 +120,8 @@ export default function Reports() {
   }, [load]);
 
   async function exportFile(type) {
+    if (exportBusy) return;
+    setExportBusy(type);
     try {
       const range = activeRange();
       if (period === 'custom' && !range) {
@@ -143,6 +146,8 @@ export default function Reports() {
       URL.revokeObjectURL(url);
     } catch (err) {
       alert(err.message);
+    } finally {
+      setExportBusy('');
     }
   }
 
@@ -151,11 +156,21 @@ export default function Reports() {
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <h2 className="text-xl font-semibold">Reports</h2>
         <div className="flex gap-2">
-          <button type="button" className="btn-ghost text-xs" onClick={() => exportFile('csv')}>
-            Export CSV
+          <button
+            type="button"
+            className="btn-ghost text-xs"
+            disabled={Boolean(exportBusy)}
+            onClick={() => exportFile('csv')}
+          >
+            {exportBusy === 'csv' ? 'Exporting…' : 'Export CSV'}
           </button>
-          <button type="button" className="btn-ghost text-xs" onClick={() => exportFile('excel')}>
-            Export Excel
+          <button
+            type="button"
+            className="btn-ghost text-xs"
+            disabled={Boolean(exportBusy)}
+            onClick={() => exportFile('excel')}
+          >
+            {exportBusy === 'excel' ? 'Exporting…' : 'Export Excel'}
           </button>
           <button type="button" className="btn-primary text-xs" onClick={load}>
             Refresh

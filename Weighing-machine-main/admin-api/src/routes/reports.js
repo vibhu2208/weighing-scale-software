@@ -22,6 +22,7 @@ const {
   mergeRemoteWithMirror,
 } = require('../services/reportMedia');
 const { getAdvanceSettings } = require('../services/settingsService');
+const { safeDownloadName } = require('../httpUtil');
 
 async function reportCompanyName() {
   try {
@@ -224,7 +225,7 @@ router.get('/:slip/pdf', async (req, res) => {
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${built.filename}"`,
+      `attachment; filename="${safeDownloadName(built.filename, 'report.pdf')}"`,
     );
     res.setHeader('X-PDF-Cache', built.fromCache ? 'HIT' : 'MISS');
     return res.send(built.pdf);

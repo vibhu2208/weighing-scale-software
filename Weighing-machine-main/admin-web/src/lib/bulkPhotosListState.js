@@ -6,6 +6,8 @@
 export const BULK_PHOTOS_FILTER_DEFAULTS = {
   day: 'today',
   customDate: '',
+  rangeFrom: '',
+  rangeTo: '',
   vehicle: 'all',
   operator: 'all',
   destination: 'all',
@@ -15,7 +17,15 @@ export const BULK_PHOTOS_FILTER_DEFAULTS = {
   search: '',
 };
 
-const DAY_VALUES = new Set(['today', 'tomorrow', 'yesterday', 'last_7_days', 'custom']);
+const DAY_VALUES = new Set([
+  'today',
+  'tomorrow',
+  'yesterday',
+  'last_7_days',
+  'this_month',
+  'custom',
+  'range',
+]);
 const TICKET_VALUES = new Set(['all', 'CLOSED', 'OPEN']);
 const SYNC_VALUES = new Set(['all', 'hold', 'synced', 'pending', 'waiting']);
 const PHOTO_VALUES = new Set(['all', 'missing', 'complete']);
@@ -60,10 +70,23 @@ export function parseBulkPhotosSearch(search) {
   const date = cleanText(params.get('date')).trim();
   const customDate = day === 'custom' && isRealYmd(date) ? date : '';
   if (day === 'custom' && !customDate) day = BULK_PHOTOS_FILTER_DEFAULTS.day;
+  let rangeFrom = '';
+  let rangeTo = '';
+  if (day === 'range') {
+    const from = cleanText(params.get('from')).trim();
+    const to = cleanText(params.get('to')).trim();
+    if (isRealYmd(from) && isRealYmd(to)) {
+      [rangeFrom, rangeTo] = from <= to ? [from, to] : [to, from];
+    } else {
+      day = BULK_PHOTOS_FILTER_DEFAULTS.day;
+    }
+  }
   const searchText = cleanText(params.get('q'));
   return {
     day,
     customDate,
+    rangeFrom,
+    rangeTo,
     vehicle: pickNamed(params.get('vehicle'), BULK_PHOTOS_FILTER_DEFAULTS.vehicle),
     operator: pickNamed(params.get('operator'), BULK_PHOTOS_FILTER_DEFAULTS.operator),
     destination: pickNamed(params.get('destination'), BULK_PHOTOS_FILTER_DEFAULTS.destination),
@@ -88,6 +111,8 @@ export function serializeBulkPhotosSearch(state) {
       const params = new URLSearchParams();
       if (state?.day) params.set('day', state.day);
       if (state?.customDate) params.set('date', state.customDate);
+      if (state?.rangeFrom) params.set('from', state.rangeFrom);
+      if (state?.rangeTo) params.set('to', state.rangeTo);
       if (state?.vehicle) params.set('vehicle', state.vehicle);
       if (state?.operator) params.set('operator', state.operator);
       if (state?.destination) params.set('destination', state.destination);
@@ -101,6 +126,10 @@ export function serializeBulkPhotosSearch(state) {
   const params = new URLSearchParams();
   if (parsed.day !== BULK_PHOTOS_FILTER_DEFAULTS.day) params.set('day', parsed.day);
   if (parsed.day === 'custom' && parsed.customDate) params.set('date', parsed.customDate);
+  if (parsed.day === 'range') {
+    params.set('from', parsed.rangeFrom);
+    params.set('to', parsed.rangeTo);
+  }
   if (parsed.vehicle !== BULK_PHOTOS_FILTER_DEFAULTS.vehicle) params.set('vehicle', parsed.vehicle);
   if (parsed.operator !== BULK_PHOTOS_FILTER_DEFAULTS.operator) {
     params.set('operator', parsed.operator);

@@ -137,12 +137,19 @@ async function reassertVehicleFromAppliedEdits({ hours = 72, limit = 100 } = {})
 }
 
 let vehicleReassertTimer = null;
+let vehicleReassertRunning = false;
 function startVehicleReassertWorker() {
   if (vehicleReassertTimer) return;
   const tick = () => {
-    reassertVehicleFromAppliedEdits().catch((err) => {
-      console.warn('[sync] vehicle reassert failed', err.message);
-    });
+    if (vehicleReassertRunning) return;
+    vehicleReassertRunning = true;
+    reassertVehicleFromAppliedEdits()
+      .catch((err) => {
+        console.warn('[sync] vehicle reassert failed', err.message);
+      })
+      .finally(() => {
+        vehicleReassertRunning = false;
+      });
   };
   tick();
   vehicleReassertTimer = setInterval(tick, 20_000);

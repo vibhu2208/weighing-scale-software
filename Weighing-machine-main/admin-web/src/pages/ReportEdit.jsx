@@ -5,6 +5,7 @@ import { api } from '../api/client.js';
 import RemovePhotoButton from '../components/RemovePhotoButton.jsx';
 import { fmtDate, fmtKg, toDatetimeLocalValue } from '../lib/format.js';
 import blankPhotoUrl from '../assets/blank-photo.png';
+import { isSafeImageUrl } from '../lib/safeUrl.js';
 
 const PHOTO_SLOTS = [1, 2, 3];
 
@@ -27,24 +28,13 @@ function photoKey(pass, slot) {
   return `${pass}:${slot}`;
 }
 
-/** Only blob / http(s) image URLs may open in the lightbox. */
-function isSafeImageUrl(url) {
-  const raw = String(url || '').trim();
-  if (!raw) return false;
-  try {
-    const parsed = new URL(raw, window.location.origin);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'blob:';
-  } catch {
-    return false;
-  }
-}
-
 function PhotoSlot({
   pass,
   slot,
   title,
   existingUrl,
   previewUrl,
+  fullUrl,
   onFileChange,
   onUseBlankImage,
   onViewImage,
@@ -52,6 +42,7 @@ function PhotoSlot({
   disabled,
 }) {
   const displayUrl = previewUrl || existingUrl || '';
+  const viewUrl = previewUrl || fullUrl || existingUrl || '';
   const canView = isSafeImageUrl(displayUrl);
   const canRemove = Boolean(previewUrl || existingUrl);
   return (
@@ -71,7 +62,7 @@ function PhotoSlot({
             className="group h-full w-full cursor-zoom-in p-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 focus-visible:ring-inset"
             title={`View ${title}`}
             aria-label={`View ${title}`}
-            onClick={() => onViewImage?.({ url: displayUrl, label: title })}
+            onClick={() => onViewImage?.({ url: viewUrl, label: title })}
           >
             <img
               src={displayUrl}
@@ -164,6 +155,7 @@ export default function ReportEdit() {
 
   useEffect(() => {
     setLightbox(null);
+    let cancelled = false;
     async function load() {
       setLoading(true);
       try {
@@ -174,6 +166,7 @@ export default function ReportEdit() {
           api.getList('destinations'),
           api.getList('operators'),
         ]);
+        if (cancelled) return;
         const r = reportRes.report;
         setReport(r);
         setForm({
@@ -195,12 +188,15 @@ export default function ReportEdit() {
           operators: operators.items || [],
         });
       } catch (err) {
-        setError(err.message);
+        if (!cancelled) setError(err.message);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     load();
+    return () => {
+      cancelled = true;
+    };
   }, [slip]);
 
   function updateField(key, value) {
@@ -591,7 +587,11 @@ export default function ReportEdit() {
                     pass={pass}
                     slot={slot}
                     title={`Camera ${slot}`}
-                    existingUrl={report?.[`${columnPrefix}_${slot}_url`]}
+                    existingUrl={
+                      report?.[`${columnPrefix}_${slot}_thumb_url`] ||
+                      report?.[`${columnPrefix}_${slot}_url`]
+                    }
+                    fullUrl={report?.[`${columnPrefix}_${slot}_url`]}
                     previewUrl={previews[photoKey(pass, slot)]}
                     onFileChange={onPhotoFileChange}
                     onUseBlankImage={onUseBlankImage}

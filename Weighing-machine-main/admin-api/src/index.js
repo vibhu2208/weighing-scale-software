@@ -29,16 +29,36 @@ const { query } = require('./db');
 const app = express();
 const PORT = process.env.PORT || 3001;
 
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  next();
+});
 
 const corsOrigin = process.env.CORS_ORIGIN || '*';
 app.use(
   cors({
     origin: corsOrigin === '*' ? true : corsOrigin.split(',').map((s) => s.trim()),
-    credentials: true,
+    credentials: corsOrigin !== '*',
   }),
 );
-// Base64 photos can exceed 12 MB before server-side resize; allow intake then normalize.
-app.use(express.json({ limit: '40mb' }));
+
+const LARGE_JSON_PATHS = new Set([
+  '/media/upload',
+  '/media/remote-trip-upload',
+  '/media/fill-vehicle-still',
+  '/admin-builder/process',
+]);
+
+app.use((req, res, next) => {
+  let limit = '256kb';
+  if (LARGE_JSON_PATHS.has(req.path)) limit = '40mb';
+  else if (req.path === '/remote-trips/bulk') limit = '2mb';
+  return express.json({ limit })(req, res, next);
+});
 
 app.get('/health', (_req, res) => {
   res.json({
@@ -59,7 +79,11 @@ app.use('/admin-builder', adminBuilderRoutes);
 
 app.use((err, _req, res, _next) => {
   console.error('[api] error', err);
-  res.status(500).json({ ok: false, error: err.message || 'Internal error' });
+  const tooLarge = err?.type === 'entity.too.large' || err?.status === 413;
+  res.status(tooLarge ? 413 : 500).json({
+    ok: false,
+    error: tooLarge ? 'Request body too large' : 'Internal error',
+  });
 });
 
 async function bootstrap() {

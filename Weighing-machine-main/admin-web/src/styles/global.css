@@ -32,4 +32,8 @@
   .field-input {
     @apply w-full rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-brand-500 focus:outline-none focus:ring-1 focus:ring-brand-500/40;
   }
+  .bulk-trip-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 7.5rem;
+  }
 }

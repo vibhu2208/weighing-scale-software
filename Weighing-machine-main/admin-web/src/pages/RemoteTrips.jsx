@@ -569,25 +569,29 @@ export default function RemoteTrips() {
   const [createdTrip, setCreatedTrip] = useState(null);
   const [listsReady, setListsReady] = useState(false);
 
+  const tripsSeq = React.useRef(0);
+
   const loadTrips = useCallback(async () => {
+    const seq = ++tripsSeq.current;
     setLoading(true);
     try {
-      const params = { limit: '50' };
+      const params = { limit: '50', recover_photos: 'false' };
       if (showPendingOnly) params.pending = 'true';
       const data = await api.getRemoteTrips(params);
+      if (seq !== tripsSeq.current) return;
       setRows(data.rows || []);
     } catch (err) {
-      setError(err.message);
+      if (seq === tripsSeq.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (seq === tripsSeq.current) setLoading(false);
     }
   }, [showPendingOnly]);
 
   const loadReservations = useCallback(async () => {
     try {
       const [heldRes, activeRes] = await Promise.all([
-        api.getSlipReservations({ status: 'held', limit: '100' }),
-        api.getSlipReservations({ status: 'active', limit: '100' }),
+        api.getSlipReservations({ status: 'held', limit: '300' }),
+        api.getSlipReservations({ status: 'active', limit: '300' }),
       ]);
       setReservations(heldRes.rows || []);
       const pending = (activeRes.rows || []).filter(

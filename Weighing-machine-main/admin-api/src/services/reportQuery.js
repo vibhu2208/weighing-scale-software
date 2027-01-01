@@ -51,8 +51,8 @@ function buildWhere(siteId, filters = {}) {
     params.push(filters.material);
   }
   if (filters.search && String(filters.search).trim()) {
-    const term = `%${String(filters.search).trim()}%`;
-    const upperTerm = `%${String(filters.search).trim().toUpperCase()}%`;
+    const raw = String(filters.search).trim().slice(0, 80);
+    const term = `%${raw}%`;
     clauses.push(`(
       slip_number ILIKE $${idx} OR
       UPPER(truck_number) LIKE $${idx + 1} OR
@@ -62,7 +62,7 @@ function buildWhere(siteId, filters = {}) {
       UPPER(COALESCE(material, '')) LIKE $${idx + 1} OR
       UPPER(COALESCE(destination, '')) LIKE $${idx + 1}
     )`);
-    params.push(term, upperTerm);
+    params.push(term, `%${raw.toUpperCase()}%`);
     idx += 2;
   }
 
@@ -72,7 +72,7 @@ function buildWhere(siteId, filters = {}) {
 async function queryPaginated(queryFn, siteId, filters = {}, options = {}) {
   const { where, params, reportDateSql } = buildWhere(siteId, filters);
   const limit = Math.max(1, Math.min(Number(filters.limit) || 50, 200));
-  const page = Math.max(0, Number(filters.page) || 0);
+  const page = Math.max(0, Math.min(Math.floor(Number(filters.page) || 0), 1000));
   const offset = page * limit;
   const distinctOrder = `slip_number, ${PHOTO_SCORE_SQL} DESC, ${reportDateSql} DESC`;
   const skipCount = Boolean(options.skipCount);

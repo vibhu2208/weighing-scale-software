@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client.js';
 import Badge from './Badge.jsx';
@@ -61,20 +61,23 @@ export default function CreatedTripsSync({
   const [updatedAt, setUpdatedAt] = useState(null);
   const [resyncId, setResyncId] = useState('');
   const highlight = new Set(highlightIds);
+  const loadSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      const params = { limit: '100' };
+      const params = { limit: '100', recover_photos: 'false' };
       if (pendingOnly) params.pending = 'true';
       const data = await api.getRemoteTrips(params);
+      if (seq !== loadSeq.current) return;
       setRows(data.rows || []);
       setError('');
       setUpdatedAt(new Date());
     } catch (err) {
-      setError(err.message);
+      if (seq === loadSeq.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [pendingOnly]);
 
@@ -83,8 +86,17 @@ export default function CreatedTripsSync({
   }, [load, refreshKey]);
 
   useEffect(() => {
-    const id = setInterval(load, REFRESH_MS);
-    return () => clearInterval(id);
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible') load();
+    }, REFRESH_MS);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [load]);
 
   const sorted = [...rows].sort((a, b) => {
